@@ -1,0 +1,29 @@
+[package]
+name = "rworker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rworker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+rworker-core.workspace = true
+rworker-llm.workspace = true
+rworker-mcp.workspace = true
+rworker-tools.workspace = true
+rworker-wire.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

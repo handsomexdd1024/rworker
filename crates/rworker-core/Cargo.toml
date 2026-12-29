@@ -1,0 +1,26 @@
+[package]
+name = "rworker-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures.workspace = true
+reqwest.workspace = true
+rworker-llm.workspace = true
+rworker-mcp.workspace = true
+rworker-tools.workspace = true
+rworker-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

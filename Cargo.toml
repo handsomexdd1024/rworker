@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rworker-wire",
+    "crates/rworker-llm",
+    "crates/rworker-tools",
+    "crates/rworker-mcp",
+    "crates/rworker-core",
+    "bins/rworker",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.96"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+rworker-wire = { path = "crates/rworker-wire" }
+rworker-llm = { path = "crates/rworker-llm" }
+rworker-tools = { path = "crates/rworker-tools" }
+rworker-mcp = { path = "crates/rworker-mcp" }
+rworker-core = { path = "crates/rworker-core" }
+
+# Async runtime & HTTP
+tokio = { version = "1.55.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+futures = "0.3.34"
+http = "1.6.0"
+eventsource-stream = "0.2.3"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "stream", "json"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process", "reqwest"] }
+
+# Serialization & utilities
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
+sha2 = "0.11.3"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+thiserror = "2.0.27"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+
+# Search & tools
+ignore = "0.4.35"
+globset = "0.4.22"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+
+# Platform-specific
+libc = "0.2.192"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Dev / test
+tempfile = "3"

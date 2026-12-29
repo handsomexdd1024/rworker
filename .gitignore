@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Node / Paseo plugin artifacts
+plugin/node_modules/
+plugin/.paseo-cache/
+node_modules/
+
+# Logs and temp files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Environment / local secrets
+.env
+.env.*
+!.env.example
+
+# Orchestrator / local state
+.orchestrator/

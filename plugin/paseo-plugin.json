@@ -1,0 +1,8 @@
+{
+  "id": "rworker-direct",
+  "name": "rworker Direct",
+  "description": "Rust OpenAI Responses harness + bili DCP.",
+  "requirements": {
+    "paseo": ">=0.23.0"
+  }
+}

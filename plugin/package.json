@@ -1,0 +1,21 @@
+{
+  "name": "paseo-rworker-direct",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/**/*.test.ts"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.22.4",
+    "@getpaseo/protocol": "0.22.4",
+    "@getpaseo/client": "0.22.4",
+    "typescript": "5.9.3",
+    "@types/node": "20.19.37",
+    "tsx": "^4.19.0"
+  }
+}
