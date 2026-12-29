@@ -48,7 +48,6 @@ pub struct NormalizedUsage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
-    #[serde(default)]
     pub reasoning_tokens: u64,
     pub total_context_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,7 +340,7 @@ impl<'de> Deserialize<'de> for TurnEntry {
                     take_optional(&mut map, "client_message_id")?;
                 let content: Vec<UserContentPart> = take_default(&mut map, "content")?;
                 let is_steer: bool = take_default(&mut map, "is_steer")?;
-                let timestamp_ms: u64 = take_default(&mut map, "timestamp_ms")?;
+                let timestamp_ms: u64 = take_required(&mut map, "timestamp_ms")?;
                 Ok(TurnEntry::User {
                     id,
                     client_message_id,
@@ -355,7 +354,7 @@ impl<'de> Deserialize<'de> for TurnEntry {
                 let turn_id: String = take_required(&mut map, "turn_id")?;
                 let items: Vec<AssistantItem> = take_default(&mut map, "items")?;
                 let usage: Option<NormalizedUsage> = take_optional(&mut map, "usage")?;
-                let timestamp_ms: u64 = take_default(&mut map, "timestamp_ms")?;
+                let timestamp_ms: u64 = take_required(&mut map, "timestamp_ms")?;
                 Ok(TurnEntry::Assistant {
                     id,
                     turn_id,
@@ -368,7 +367,7 @@ impl<'de> Deserialize<'de> for TurnEntry {
                 let id: String = take_required(&mut map, "id")?;
                 let turn_id: String = take_required(&mut map, "turn_id")?;
                 let results: Vec<ToolCallOutput> = take_default(&mut map, "results")?;
-                let timestamp_ms: u64 = take_default(&mut map, "timestamp_ms")?;
+                let timestamp_ms: u64 = take_required(&mut map, "timestamp_ms")?;
                 Ok(TurnEntry::ToolBatchResult {
                     id,
                     turn_id,

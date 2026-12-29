@@ -52,12 +52,13 @@ pub fn freeze_responses_tools(tools: &[ToolDefinition]) -> Result<Box<RawValue>,
     to_raw_value(&wire_tools)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub call_id: String,
     pub name: String,
     pub arguments_raw: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_input: Option<Value>,
 }
 
@@ -109,6 +110,7 @@ impl fmt::Debug for ToolExecutionContext {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolExecutionResult {
     pub output: String,
+    #[serde(default)]
     pub is_error: bool,
     pub detail: IpcToolCallDetail,
 }

@@ -7,9 +7,14 @@ use serde_json::value::RawValue;
 use crate::ipc::IpcMetric;
 use crate::ir::{NormalizedUsage, TurnEntry};
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 /// Immutable session header stored as the first JSONL line of a transcript.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHeader {
+    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub session_id: String,
     pub cwd: String,
@@ -17,6 +22,7 @@ pub struct SessionHeader {
     pub created_at_ms: u64,
     pub frozen_system_prompt: String,
     pub frozen_tools_raw: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
@@ -135,7 +141,7 @@ impl<'de> Deserialize<'de> for TranscriptRecord {
                 let session_id: String = take_required(&mut map, "session_id")?;
                 let cwd: String = take_required(&mut map, "cwd")?;
                 let model: String = take_required(&mut map, "model")?;
-                let created_at_ms: u64 = take_default(&mut map, "created_at_ms")?;
+                let created_at_ms: u64 = take_required(&mut map, "created_at_ms")?;
                 let frozen_system_prompt: String = take_required(&mut map, "frozen_system_prompt")?;
                 let frozen_tools_raw: Box<RawValue> =
                     take_required_raw(&mut map, "frozen_tools_raw")?;
@@ -157,10 +163,10 @@ impl<'de> Deserialize<'de> for TranscriptRecord {
             }
             "turn_meta" => {
                 let turn_id: String = take_required(&mut map, "turn_id")?;
-                let elapsed_ms: u64 = take_default(&mut map, "elapsed_ms")?;
+                let elapsed_ms: u64 = take_required(&mut map, "elapsed_ms")?;
                 let usage: Option<NormalizedUsage> = take_optional(&mut map, "usage")?;
                 let metrics: Vec<IpcMetric> = take_default(&mut map, "metrics")?;
-                let timestamp_ms: u64 = take_default(&mut map, "timestamp_ms")?;
+                let timestamp_ms: u64 = take_required(&mut map, "timestamp_ms")?;
                 Ok(TranscriptRecord::TurnMeta {
                     turn_id,
                     elapsed_ms,

@@ -447,6 +447,7 @@ pub enum IpcOptionControl {
         icon: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_value: Option<String>,
+        #[serde(default)]
         choices: Vec<IpcOptionChoice>,
     },
 }
@@ -454,7 +455,9 @@ pub enum IpcOptionControl {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcCatalog {
+    #[serde(default)]
     pub models: Vec<IpcModel>,
+    #[serde(default)]
     pub modes: Vec<IpcMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_options: Option<Vec<IpcThinkingOption>>,
@@ -616,6 +619,7 @@ pub enum IpcOutbound {
     CanStopRuntime {
         request_id: String,
         session_id: String,
+        #[serde(default)]
         can_stop: bool,
     },
     #[serde(rename = "request.completed")]
