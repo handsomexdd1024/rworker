@@ -829,3 +829,527 @@ async fn catalog_outputs_valid_json_without_anthropic() {
         !id.starts_with("anthropic/")
     }));
 }
+
+#[tokio::test]
+async fn catalog_broken_pipe_exits_cleanly() {
+    let mut child = Command::new(BIN)
+        .args(["catalog"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rworker catalog");
+
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+
+    let mut first_line = String::new();
+    let mut reader = BufReader::new(&mut stdout);
+    let n = reader.read_line(&mut first_line).await.expect("read first line");
+    assert!(n > 0, "expected catalog output");
+    // Drop stdout immediately to trigger BrokenPipe on the remaining JSON payload.
+    drop(reader);
+    drop(stdout);
+
+    let mut err_buf = String::new();
+    let _ = stderr.read_to_string(&mut err_buf).await;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("catalog timed out after BrokenPipe")
+        .expect("wait on catalog");
+    assert!(
+        status.success(),
+        "expected exit 0 on BrokenPipe, got {status}; stderr:\n{err_buf}"
+    );
+    assert!(
+        !err_buf.contains("Broken pipe"),
+        "BrokenPipe should be handled silently, stderr:\n{err_buf}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_health_redaction_bili_off_and_transcripts_env() {
+    let secret_rw = "sk-rworker-secret-MUST-NOT-LEAK-111";
+    let secret_oai = "sk-openai-secret-MUST-NOT-LEAK-222";
+    let custom_transcripts = tempfile::tempdir().expect("transcripts tempdir");
+    let custom_dir_str = custom_transcripts.path().display().to_string();
+
+    // 1. Healthy mock /__bili/stats -> exit 0, text + JSON, redaction + RWORKER_TRANSCRIPTS_DIR.
+    let ok_server = MockResponsesServer::start(Arc::new(|req, _| {
+        assert_eq!(req.path, "/__bili/stats");
+        MockResponse::Http {
+            status: 200,
+            body: r#"{"ok":true,"requests":7}"#.to_string(),
+        }
+    }))
+    .await;
+
+    let out_text = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://llmgw.byr.ink",
+            "--bili",
+            &ok_server.url(),
+        ])
+        .env("RWORKER_API_KEY", secret_rw)
+        .env("OPENAI_API_KEY", secret_oai)
+        .env("RWORKER_TRANSCRIPTS_DIR", &custom_dir_str)
+        .output()
+        .await
+        .expect("run rworker doctor text");
+    let text_out = String::from_utf8_lossy(&out_text.stdout);
+    let text_err = String::from_utf8_lossy(&out_text.stderr);
+    assert!(
+        out_text.status.success(),
+        "doctor 200 failed: stdout={text_out}\nstderr={text_err}"
+    );
+    assert!(text_out.contains("http_200"), "missing http_200: {text_out}");
+    assert!(text_out.contains("[SET]"), "missing redacted [SET]: {text_out}");
+    assert!(
+        text_out.contains(&custom_dir_str),
+        "doctor should honor RWORKER_TRANSCRIPTS_DIR: {text_out}"
+    );
+    assert!(!text_out.contains(secret_rw) && !text_err.contains(secret_rw));
+    assert!(!text_out.contains(secret_oai) && !text_err.contains(secret_oai));
+
+    let out_json = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://llmgw.byr.ink",
+            "--bili",
+            &ok_server.url(),
+            "--json",
+        ])
+        .env("RWORKER_API_KEY", secret_rw)
+        .env("OPENAI_API_KEY", secret_oai)
+        .env("RWORKER_TRANSCRIPTS_DIR", &custom_dir_str)
+        .output()
+        .await
+        .expect("run rworker doctor --json");
+    let json_out = String::from_utf8_lossy(&out_json.stdout);
+    let json_err = String::from_utf8_lossy(&out_json.stderr);
+    assert!(
+        out_json.status.success(),
+        "doctor --json failed: stdout={json_out}\nstderr={json_err}"
+    );
+    let parsed: Value = serde_json::from_str(&json_out).expect("doctor --json valid JSON");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["biliStats"]["status"], "http_200");
+    assert_eq!(parsed["transcriptsDir"], custom_dir_str);
+    assert_eq!(parsed["env"]["RWORKER_API_KEY"], "[SET]");
+    assert_eq!(parsed["env"]["OPENAI_API_KEY"], "[SET]");
+    assert!(!json_out.contains(secret_rw) && !json_err.contains(secret_rw));
+    assert!(!json_out.contains(secret_oai) && !json_err.contains(secret_oai));
+
+    // 2. Unhealthy mock /__bili/stats (HTTP 500) -> non-zero exit code.
+    let err_server = MockResponsesServer::start(Arc::new(|_, _| MockResponse::Http {
+        status: 500,
+        body: r#"{"error":"boom"}"#.to_string(),
+    }))
+    .await;
+    let out_fail = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://llmgw.byr.ink",
+            "--bili",
+            &err_server.url(),
+            "--json",
+        ])
+        .output()
+        .await
+        .expect("run failing rworker doctor");
+    assert!(!out_fail.status.success(), "expected non-zero exit on 500");
+    let parsed_fail: Value =
+        serde_json::from_slice(&out_fail.stdout).expect("failing doctor --json valid JSON");
+    assert_eq!(parsed_fail["ok"], false);
+    assert_eq!(parsed_fail["biliStats"]["status"], "http_500");
+
+    // 3. --bili off -> exit 0, disabled.
+    let out_off = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://llmgw.byr.ink",
+            "--bili",
+            "off",
+            "--json",
+        ])
+        .output()
+        .await
+        .expect("run doctor --bili off");
+    assert!(out_off.status.success());
+    let parsed_off: Value =
+        serde_json::from_slice(&out_off.stdout).expect("doctor --bili off valid JSON");
+    assert_eq!(parsed_off["ok"], true);
+    assert_eq!(parsed_off["biliStats"]["status"], "disabled");
+}
+
+#[tokio::test]
+async fn serve_stdio_explicit_shutdown_during_active_turn_is_fast() {
+    for with_request_id in [true, false] {
+        let cwd = tempfile::tempdir().expect("cwd tempdir");
+        let transcripts = tempfile::tempdir().expect("transcripts tempdir");
+        let server = MockResponsesServer::start(Arc::new(|_, _| {
+            MockResponse::Sse(sse_function_call(
+                "resp_sd",
+                "fc_sd",
+                "call_sd",
+                "bash",
+                &json!({ "command": "sleep 5 && echo SHOULD_BE_CANCELED" }),
+                100,
+                0,
+                10,
+            ))
+        }))
+        .await;
+
+        let mut client = StdioClient::spawn(&server.url(), transcripts.path(), "info");
+        client
+            .send(json!({
+                "type": "initialize",
+                "requestId": "init-sd",
+                "protocolVersion": 1,
+                "capabilities": ["prompt.message"]
+            }))
+            .await;
+        client
+            .wait_for(Duration::from_secs(5), |f| {
+                matches!(f, IpcOutbound::Initialized { .. })
+            })
+            .await;
+
+        client
+            .send(json!({
+                "type": "session.open",
+                "requestId": "open-sd",
+                "sessionId": "s-sd",
+                "history": "skip",
+                "config": {
+                    "cwd": cwd.path().display().to_string(),
+                    "env": {},
+                    "mcpServers": {},
+                    "model": "byr/deepseek-v4.1-flash-coder",
+                    "mode": "auto",
+                    "persist": false
+                }
+            }))
+            .await;
+        client
+            .wait_for(Duration::from_secs(5), |f| {
+                matches!(
+                    f,
+                    IpcOutbound::Event {
+                        payload: SessionEventPayload::SessionReady { .. },
+                        ..
+                    }
+                )
+            })
+            .await;
+
+        client
+            .send(json!({
+                "type": "session.prompt",
+                "sessionId": "s-sd",
+                "clientMessageId": "p-sd",
+                "input": { "type": "message", "content": [{ "type": "text", "text": "Sleep long" }] }
+            }))
+            .await;
+        client
+            .wait_for(Duration::from_secs(5), |f| {
+                matches!(
+                    f,
+                    IpcOutbound::Event {
+                        payload: SessionEventPayload::TimelineItem {
+                            item: IpcTimelineItem::ToolCall { .. }
+                        },
+                        ..
+                    }
+                )
+            })
+            .await;
+
+        let start = tokio::time::Instant::now();
+        if with_request_id {
+            client
+                .send(json!({ "type": "shutdown", "requestId": "sd-req-1" }))
+                .await;
+            client
+                .wait_for(Duration::from_millis(1400), |f| {
+                    matches!(f, IpcOutbound::RequestCompleted { request_id } if request_id == "sd-req-1")
+                })
+                .await;
+        } else {
+            client.send(json!({ "type": "shutdown" })).await;
+        }
+
+        let status = tokio::time::timeout(Duration::from_millis(1400), client.child.wait())
+            .await
+            .expect("shutdown exceeded 1400ms budget")
+            .expect("wait on child");
+        let elapsed = start.elapsed();
+        assert!(
+            status.success(),
+            "expected exit 0 on explicit shutdown (with_request_id={with_request_id}), got {status}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "shutdown took {elapsed:?}, exceeding plugin 1500ms budget"
+        );
+    }
+}
+
+#[tokio::test]
+async fn serve_stdio_same_session_causal_ordering() {
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+    let transcripts = tempfile::tempdir().expect("transcripts tempdir");
+    let step_map: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let step_h = Arc::clone(&step_map);
+
+    let server = MockResponsesServer::start(Arc::new(move |req, _| {
+        let sid = req.header("x-session-id").unwrap_or("").to_string();
+        let step = {
+            let mut m = step_h.lock().expect("step map lock");
+            let e = m.entry(sid.clone()).or_insert(0);
+            let cur = *e;
+            *e += 1;
+            cur
+        };
+        if sid == "ord-steer" {
+            if step == 0 {
+                MockResponse::Sse(sse_function_call(
+                    "resp_os1",
+                    "fc_os1",
+                    "call_os1",
+                    "bash",
+                    &json!({ "command": "sleep 0.15 && echo ORD_STEP1" }),
+                    200,
+                    0,
+                    20,
+                ))
+            } else {
+                let input_str = serde_json::to_string(&req.body_json()["input"]).unwrap();
+                assert!(input_str.contains("ORD_STEP1"));
+                assert!(input_str.contains("causal-steer-text"));
+                MockResponse::Sse(sse_message("resp_os2", "msg_os2", "ord done", 250, 150, 15))
+            }
+        } else {
+            MockResponse::Sse(sse_message(
+                "resp_other",
+                "msg_other",
+                "unexpected",
+                100,
+                0,
+                10,
+            ))
+        }
+    }))
+    .await;
+
+    let mut client = StdioClient::spawn(&server.url(), transcripts.path(), "info");
+    client
+        .send(json!({
+            "type": "initialize",
+            "requestId": "init-ord",
+            "protocolVersion": 1,
+            "capabilities": ["prompt.message", "prompt.steer", "session.can_stop_runtime"]
+        }))
+        .await;
+    client
+        .wait_for(Duration::from_secs(5), |f| {
+            matches!(f, IpcOutbound::Initialized { .. })
+        })
+        .await;
+
+    // 1. Back-to-back session.open + session.prompt + session.steer in one pipe write.
+    let batch1 = [
+        json!({
+            "type": "session.open",
+            "requestId": "open-ord-1",
+            "sessionId": "ord-steer",
+            "history": "skip",
+            "config": {
+                "cwd": cwd.path().display().to_string(),
+                "env": {},
+                "mcpServers": {},
+                "model": "byr/deepseek-v4.1-flash-coder",
+                "mode": "auto",
+                "persist": false
+            }
+        }),
+        json!({
+            "type": "session.prompt",
+            "sessionId": "ord-steer",
+            "clientMessageId": "p-ord-1",
+            "input": { "type": "message", "content": [{ "type": "text", "text": "Run ord" }] }
+        }),
+        json!({
+            "type": "session.steer",
+            "sessionId": "ord-steer",
+            "clientMessageId": "s-ord-1",
+            "content": [{ "type": "text", "text": "causal-steer-text" }]
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+    client.send_raw(&batch1).await;
+
+    let mut prompt_turn_id = None;
+    let mut steer_turn_id = None;
+    let mut ord_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(prompt_turn_id.is_some() && steer_turn_id.is_some() && ord_done) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match client.recv_frame(rem).await {
+            IpcOutbound::Event {
+                session_id,
+                payload:
+                    SessionEventPayload::PromptResult {
+                        client_message_id,
+                        result,
+                    },
+                ..
+            } if session_id == "ord-steer" => {
+                if client_message_id == "p-ord-1" {
+                    match result {
+                        IpcPromptResult::Turn { turn_id } => prompt_turn_id = Some(turn_id),
+                        other => panic!("expected Turn for p-ord-1, got {other:?}"),
+                    }
+                } else if client_message_id == "s-ord-1" {
+                    match result {
+                        IpcPromptResult::Steer { turn_id } => steer_turn_id = Some(turn_id),
+                        other => panic!("expected Steer for s-ord-1, got {other:?}"),
+                    }
+                }
+            }
+            IpcOutbound::Event {
+                session_id,
+                payload: SessionEventPayload::TurnState { state, .. },
+                ..
+            } if session_id == "ord-steer" && state == "completed" => {
+                ord_done = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(prompt_turn_id, steer_turn_id, "steer must attach to prompt turn");
+
+    // 2. Back-to-back session.open + session.prompt + session.cancel in one pipe write.
+    let batch2 = [
+        json!({
+            "type": "session.open",
+            "requestId": "open-ord-2",
+            "sessionId": "ord-cancel",
+            "history": "skip",
+            "config": {
+                "cwd": cwd.path().display().to_string(),
+                "env": {},
+                "mcpServers": {},
+                "model": "byr/deepseek-v4.1-flash-coder",
+                "mode": "auto",
+                "persist": false
+            }
+        }),
+        json!({
+            "type": "session.prompt",
+            "sessionId": "ord-cancel",
+            "clientMessageId": "p-ord-2",
+            "input": { "type": "message", "content": [{ "type": "text", "text": "Never start" }] }
+        }),
+        json!({
+            "type": "session.cancel",
+            "requestId": "cancel-ord-2",
+            "sessionId": "ord-cancel"
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+    client.send_raw(&batch2).await;
+
+    let mut saw_cancel_completed = false;
+    let mut saw_prompt_result = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_cancel_completed && saw_prompt_result) {
+        let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+        match client.recv_frame(rem).await {
+            IpcOutbound::RequestCompleted { request_id } if request_id == "cancel-ord-2" => {
+                saw_cancel_completed = true;
+            }
+            IpcOutbound::Event {
+                session_id,
+                payload:
+                    SessionEventPayload::PromptResult {
+                        client_message_id,
+                        result,
+                    },
+                ..
+            } if session_id == "ord-cancel" && client_message_id == "p-ord-2" => {
+                assert!(
+                    matches!(result, IpcPromptResult::Failed { .. }),
+                    "expected canceled/failed prompt result for p-ord-2, got {result:?}"
+                );
+                saw_prompt_result = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Back-to-back session.open + request.cancel in one pipe write.
+    let batch3 = [
+        json!({
+            "type": "session.open",
+            "requestId": "open-cancel-me",
+            "sessionId": "ord-open-cancel",
+            "history": "skip",
+            "config": {
+                "cwd": cwd.path().display().to_string(),
+                "env": {},
+                "mcpServers": {},
+                "model": "byr/deepseek-v4.1-flash-coder",
+                "mode": "auto",
+                "persist": false
+            }
+        }),
+        json!({
+            "type": "request.cancel",
+            "requestId": "open-cancel-me"
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+    client.send_raw(&batch3).await;
+
+    client
+        .wait_for(Duration::from_secs(5), |f| {
+            matches!(f, IpcOutbound::RequestFailed { request_id, .. } if request_id == "open-cancel-me")
+        })
+        .await;
+
+    client
+        .send(json!({
+            "type": "session.can_stop_runtime",
+            "requestId": "stop-after-ord",
+            "sessionId": "ord-open-cancel"
+        }))
+        .await;
+    let can_stop = client
+        .wait_for(Duration::from_secs(5), |f| {
+            matches!(f, IpcOutbound::CanStopRuntime { request_id, .. } if request_id == "stop-after-ord")
+        })
+        .await;
+    assert!(matches!(
+        can_stop,
+        IpcOutbound::CanStopRuntime { can_stop: true, .. }
+    ));
+
+    let (status, _, stderr) = client.finish_with_eof(Duration::from_secs(5)).await;
+    assert!(status.success(), "expected exit 0, got {status}; stderr:\n{stderr}");
+}

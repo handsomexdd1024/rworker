@@ -32,18 +32,18 @@ rworker catalog | head -n 40
 
 ## 3. Configure `~/.local/share/paseo/config.json` (Redacted Template)
 
-Merge the following redacted `rworker` provider configuration into `~/.local/share/paseo/config.json` (do **not** commit real API keys). Keep `biliProxyUrl` on `http://127.0.0.1:8787` (never `:8788` / `:8789`), and use `byr/*` OpenAI Responses models only:
+Merge the following redacted snippet into `~/.local/share/paseo/config.json` (do **not** commit real API keys). If plugins are currently disabled in your config, also ensure top-level `"pluginsEnabled": true` is set.
+
+Keep `biliProxyUrl` on `http://127.0.0.1:8787` (never `:8788` / `:8789`), and use `byr/*` OpenAI Responses models only. The 7 default `byr/*` models are built into `rworker`'s catalog, so list string IDs under `shownModels` (NOT `options.models`):
 
 ```json
 {
-  "providers": {
-    "rworker": {
-      "enabled": true,
-      "providerOptions": {
-        "upstreamBaseUrl": "https://llmgw.byr.ink",
-        "biliProxyUrl": "http://127.0.0.1:8787",
-        "apiKey": "<YOUR_UPSTREAM_API_KEY>",
-        "models": [
+  "pluginsEnabled": true,
+  "agents": {
+    "providers": {
+      "rworker": {
+        "enabled": true,
+        "shownModels": [
           "byr/deepseek-v4.1-flash-coder",
           "byr/deepseek-v4.1-flash-fast-coder",
           "byr/deepseek-v4.1-flash-research",
@@ -51,14 +51,31 @@ Merge the following redacted `rworker` provider configuration into `~/.local/sha
           "byr/deepseek-v4.1-flash-fast-integrator",
           "byr/kimi-k3.1-pro",
           "byr/qwen3.8-flash"
-        ]
+        ],
+        "options": {
+          "upstreamBaseUrl": "https://llmgw.byr.ink",
+          "biliProxyUrl": "http://127.0.0.1:8787",
+          "apiKey": "<YOUR_UPSTREAM_API_KEY>"
+        }
       }
     }
   }
 }
 ```
 
-Alternatively, export credentials via environment variables (`RWORKER_API_KEY` or `OPENAI_API_KEY`, `RWORKER_UPSTREAM_URL`, `BILLION_CONTEXT_ATTACH=http://127.0.0.1:8787`) and omit `apiKey` from `config.json`.
+To add or override custom models via `options.models`, each entry **must** be a `ProviderModel` object matching `plugin/server/mapping.ts` (`{ "id": "...", "label": "..." }`), not a bare string:
+
+```json
+"models": [
+  {
+    "id": "byr/custom-responses-model",
+    "label": "Custom Responses Model",
+    "contextWindowMaxTokens": 128000
+  }
+]
+```
+
+Alternatively, export credentials via environment variables (`RWORKER_API_KEY` or `OPENAI_API_KEY`, `RWORKER_UPSTREAM_URL`, `BILLION_CONTEXT_ATTACH=http://127.0.0.1:8787`) and omit `apiKey` from `options`.
 
 Restart Paseo manually only when you are ready for it to reload the plugin and configuration.
 

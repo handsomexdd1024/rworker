@@ -1,10 +1,12 @@
 //! `rworker doctor` subcommand checking `bili` proxy health and redacted config.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rworker_core::{resolve_endpoint_config, RuntimeOverrides};
 use rworker_wire::{default_transcripts_dir, resolve_responses_endpoint};
 use serde_json::json;
@@ -33,6 +35,15 @@ fn env_redacted_value(key: &str, secret: bool) -> String {
     }
 }
 
+fn write_stdout_ignoring_broken_pipe(bytes: &[u8]) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err).context("failed to write doctor output to stdout"),
+    }
+}
+
 pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
     let overrides = RuntimeOverrides {
         upstream_base_url: args.upstream,
@@ -43,7 +54,12 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
     let endpoint = resolve_endpoint_config(&overrides, &BTreeMap::new(), &BTreeMap::new())?;
     let resolved_url =
         resolve_responses_endpoint(&endpoint.upstream_base_url, endpoint.bili_proxy_url.as_deref())?;
-    let transcripts_dir = default_transcripts_dir();
+    let transcripts_dir = std::env::var("RWORKER_TRANSCRIPTS_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_transcripts_dir);
 
     let (bili_status, bili_ok, bili_detail) = match endpoint.bili_proxy_url.as_deref() {
         None => ("disabled".to_string(), true, None),
@@ -80,6 +96,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
         "OPENAI_BASE_URL": env_redacted_value("OPENAI_BASE_URL", false),
         "BILLION_CONTEXT_ATTACH": env_redacted_value("BILLION_CONTEXT_ATTACH", false),
         "RWORKER_MODELS": env_redacted_value("RWORKER_MODELS", false),
+        "RWORKER_TRANSCRIPTS_DIR": env_redacted_value("RWORKER_TRANSCRIPTS_DIR", false),
         "RWORKER_API_KEY": env_redacted_value("RWORKER_API_KEY", true),
         "OPENAI_API_KEY": env_redacted_value("OPENAI_API_KEY", true),
     });
@@ -100,19 +117,21 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
             },
             "env": env_report,
         });
-        let mut stdout = io::stdout().lock();
-        serde_json::to_writer_pretty(&mut stdout, &report)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
+        let mut bytes = serde_json::to_vec_pretty(&report)?;
+        bytes.push(b'\n');
+        write_stdout_ignoring_broken_pipe(&bytes)?;
     } else {
-        println!("rworker doctor");
-        println!("  upstream_base_url:  {}", endpoint.upstream_base_url);
-        println!(
+        let mut buf = String::new();
+        let _ = writeln!(buf, "rworker doctor");
+        let _ = writeln!(buf, "  upstream_base_url:  {}", endpoint.upstream_base_url);
+        let _ = writeln!(
+            buf,
             "  bili_proxy_url:     {}",
             endpoint.bili_proxy_url.as_deref().unwrap_or("disabled")
         );
-        println!("  responses_endpoint: {}", resolved_url);
-        println!(
+        let _ = writeln!(buf, "  responses_endpoint: {}", resolved_url);
+        let _ = writeln!(
+            buf,
             "  api_key_configured: {}",
             if endpoint.api_key.is_some() {
                 "yes"
@@ -120,7 +139,8 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
                 "no"
             }
         );
-        println!(
+        let _ = writeln!(
+            buf,
             "  transcripts_dir:    {} ({})",
             transcripts_dir.display(),
             if transcripts_dir.exists() {
@@ -129,16 +149,17 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
                 "will create on first persist"
             }
         );
-        println!("  bili_stats:         {} (ok={})", bili_status, bili_ok);
+        let _ = writeln!(buf, "  bili_stats:         {} (ok={})", bili_status, bili_ok);
         if let Some(detail) = &bili_detail {
-            println!("  bili_detail:        {detail}");
+            let _ = writeln!(buf, "  bili_detail:        {detail}");
         }
-        println!("  env:");
+        let _ = writeln!(buf, "  env:");
         if let Some(map) = env_report.as_object() {
             for (k, v) in map {
-                println!("    {k}: {}", v.as_str().unwrap_or_default());
+                let _ = writeln!(buf, "    {k}: {}", v.as_str().unwrap_or_default());
             }
         }
+        write_stdout_ignoring_broken_pipe(buf.as_bytes())?;
     }
 
     if !bili_ok {

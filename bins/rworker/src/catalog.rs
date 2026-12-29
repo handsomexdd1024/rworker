@@ -10,9 +10,14 @@ use crate::CatalogArgs;
 pub fn run_catalog(_args: CatalogArgs) -> Result<()> {
     let extras = extract_default_extra_models(None);
     let catalog = build_catalog(&RuntimeOverrides::default(), &extras);
+    let mut bytes =
+        serde_json::to_vec_pretty(&catalog).context("failed to serialize catalog")?;
+    bytes.push(b'\n');
+
     let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &catalog).context("failed to serialize catalog")?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
-    Ok(())
+    match stdout.write_all(&bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err).context("failed to write catalog to stdout"),
+    }
 }
