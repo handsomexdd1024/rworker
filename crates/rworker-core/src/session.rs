@@ -21,7 +21,7 @@ use rworker_wire::{
 };
 use serde_json::value::RawValue;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -184,6 +184,8 @@ enum TurnPhase {
 struct TurnSyncState {
     phase: TurnPhase,
     queued_steers: VecDeque<PendingSteer>,
+    closed: bool,
+    phase_gen: u64,
 }
 
 impl Default for TurnSyncState {
@@ -191,6 +193,8 @@ impl Default for TurnSyncState {
         Self {
             phase: TurnPhase::Idle,
             queued_steers: VecDeque::new(),
+            closed: false,
+            phase_gen: 0,
         }
     }
 }
@@ -253,7 +257,7 @@ pub struct SessionHandle {
     emit: EventEmitter,
     core: Arc<AsyncMutex<SessionCoreState>>,
     turn_sync: Arc<Mutex<TurnSyncState>>,
-    phase_notify: Arc<Notify>,
+    phase_tx: watch::Sender<u64>,
     active_turn_task: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
     approval_gate: Arc<Mutex<ApprovalGate>>,
     active_bg_count: Arc<AtomicUsize>,
@@ -291,6 +295,7 @@ impl SessionHandle {
             transcript_path: state.transcript_path,
             emit_metrics,
         };
+        let (phase_tx, _) = watch::channel(0u64);
         Self {
             session_id,
             lo,
@@ -300,7 +305,7 @@ impl SessionHandle {
             emit,
             core: Arc::new(AsyncMutex::new(core)),
             turn_sync: Arc::new(Mutex::new(TurnSyncState::default())),
-            phase_notify: Arc::new(Notify::new()),
+            phase_tx,
             active_turn_task: Arc::new(AsyncMutex::new(None)),
             approval_gate: Arc::new(Mutex::new(ApprovalGate::new())),
             active_bg_count: Arc::new(AtomicUsize::new(0)),
@@ -541,12 +546,27 @@ impl SessionHandle {
             }
         };
 
-        // Check Idle and transition to Running BEFORE clearing any leftover pending permissions
-        // so an overlapping prompt never denies a live turn's permission request.
+        // Check closed/Idle and transition to Running BEFORE clearing any leftover
+        // pending permissions so an overlapping prompt never denies a live turn's
+        // permission request and closed handles never start ghost turns.
         let turn_id = self.next_turn_id();
         let cancel = CancellationToken::new();
         {
             let mut sync = self.turn_sync.lock().expect("turn sync lock");
+            if sync.closed {
+                drop(sync);
+                (self.emit)(SessionEventPayload::PromptResult {
+                    client_message_id,
+                    result: IpcPromptResult::Failed {
+                        error: IpcError {
+                            message: "Session is closed".to_string(),
+                            code: Some("session_closed".to_string()),
+                            diagnostic: None,
+                        },
+                    },
+                });
+                return;
+            }
             if !matches!(sync.phase, TurnPhase::Idle) {
                 drop(sync);
                 (self.emit)(SessionEventPayload::PromptResult {
@@ -566,6 +586,31 @@ impl SessionHandle {
                 turn_id: turn_id.clone(),
                 cancel: cancel.clone(),
             };
+            self.bump_phase_gen(&mut sync);
+        }
+
+        // If close_and_extract raced in right after phase=Running and set closed=true,
+        // abort cleanly BEFORE appending to history, emitting timeline/turn events,
+        // or spawning a turn task.
+        {
+            let mut sync = self.turn_sync.lock().expect("turn sync lock");
+            if sync.closed || cancel.is_cancelled() {
+                sync.phase = TurnPhase::Idle;
+                sync.queued_steers.clear();
+                self.bump_phase_gen(&mut sync);
+                drop(sync);
+                (self.emit)(SessionEventPayload::PromptResult {
+                    client_message_id,
+                    result: IpcPromptResult::Failed {
+                        error: IpcError {
+                            message: "Session is closed".to_string(),
+                            code: Some("session_closed".to_string()),
+                            diagnostic: None,
+                        },
+                    },
+                });
+                return;
+            }
         }
 
         if clear_pending_permissions {
@@ -590,6 +635,28 @@ impl SessionHandle {
         };
         {
             let mut st = self.core.lock().await;
+            // Re-check closed/cancel right under core lock before any append or event emit.
+            {
+                let mut sync = self.turn_sync.lock().expect("turn sync lock");
+                if sync.closed || cancel.is_cancelled() || st.mcp.is_none() {
+                    sync.phase = TurnPhase::Idle;
+                    sync.queued_steers.clear();
+                    self.bump_phase_gen(&mut sync);
+                    drop(sync);
+                    drop(st);
+                    (self.emit)(SessionEventPayload::PromptResult {
+                        client_message_id,
+                        result: IpcPromptResult::Failed {
+                            error: IpcError {
+                                message: "Session is closed".to_string(),
+                                code: Some("session_closed".to_string()),
+                                diagnostic: None,
+                            },
+                        },
+                    });
+                    return;
+                }
+            }
             st.history.push(user_entry.clone());
             if let Err(err) = st
                 .writer
@@ -630,6 +697,9 @@ impl SessionHandle {
     }
 
     /// Handles `session.steer`. Never cancels or interrupts in-flight tools.
+    ///
+    /// Uses a `watch` generation counter so `Finishing -> Idle` transitions
+    /// can never lose wakeups, and rejects steers once the session is closed.
     pub async fn submit_steer(
         self: &Arc<Self>,
         client_message_id: String,
@@ -641,18 +711,28 @@ impl SessionHandle {
         loop {
             let outcome = {
                 let mut sync = self.turn_sync.lock().expect("turn sync lock");
-                match &sync.phase {
-                    TurnPhase::Running { turn_id, .. } => {
-                        let tid = turn_id.clone();
-                        sync.queued_steers.push_back(PendingSteer {
-                            client_message_id: client_message_id.clone(),
-                            content: content.clone(),
-                            text: text.clone(),
-                        });
-                        Ok(Some(tid))
+                if sync.closed {
+                    Err(None)
+                } else {
+                    match &sync.phase {
+                        TurnPhase::Running { turn_id, .. } => {
+                            let tid = turn_id.clone();
+                            sync.queued_steers.push_back(PendingSteer {
+                                client_message_id: client_message_id.clone(),
+                                content: content.clone(),
+                                text: text.clone(),
+                            });
+                            Ok(Some(tid))
+                        }
+                        TurnPhase::Idle => Ok(None),
+                        TurnPhase::Finishing { .. } => {
+                            // Subscribe and snapshot generation under the lock so no
+                            // Finishing -> Idle transition can ever be missed.
+                            let rx = self.phase_tx.subscribe();
+                            let seen_gen = sync.phase_gen;
+                            Err(Some((rx, seen_gen)))
+                        }
                     }
-                    TurnPhase::Idle => Ok(None),
-                    TurnPhase::Finishing { .. } => Err(self.phase_notify.notified()),
                 }
             };
             match outcome {
@@ -673,9 +753,34 @@ impl SessionHandle {
                     .await;
                     return;
                 }
-                Err(notified) => {
-                    // Wait for Finishing -> Idle transition before starting the next turn.
-                    notified.await;
+                Err(None) => {
+                    (self.emit)(SessionEventPayload::PromptResult {
+                        client_message_id,
+                        result: IpcPromptResult::Failed {
+                            error: IpcError {
+                                message: "Session is closed".to_string(),
+                                code: Some("session_closed".to_string()),
+                                diagnostic: None,
+                            },
+                        },
+                    });
+                    return;
+                }
+                Err(Some((mut rx, seen_gen))) => {
+                    // Wait until phase_gen advances past seen_gen (guaranteed no lost wakeup).
+                    if rx.wait_for(|&gen| gen != seen_gen).await.is_err() {
+                        (self.emit)(SessionEventPayload::PromptResult {
+                            client_message_id,
+                            result: IpcPromptResult::Failed {
+                                error: IpcError {
+                                    message: "Session is closed".to_string(),
+                                    code: Some("session_closed".to_string()),
+                                    diagnostic: None,
+                                },
+                            },
+                        });
+                        return;
+                    }
                 }
             }
         }
@@ -733,12 +838,36 @@ impl SessionHandle {
         }
     }
 
-    /// Cancels any active turn, **awaits** the turn task to full completion so
+    /// Marks the session closed, cancels any active turn, **awaits** both the
+    /// `TurnPhase::Idle` condition (covering any in-flight `submit_prompt` between
+    /// setting `Running` and storing its `JoinHandle`) and the turn task handle so
     /// `ToolBatchResult`, `TurnMeta`, and terminal `TurnState` are committed and
-    /// emitted before closing the writer, propagates writer shutdown errors, and
-    /// releases the session's `Arc<McpManager>` reference into `WarmSessionState`.
+    /// emitted strictly before closing the writer or emitting `SessionClosed`.
+    /// On writer shutdown error, explicitly shuts down the MCP pool before returning.
     pub async fn close_and_extract(self: &Arc<Self>) -> Result<WarmSessionState, RworkerError> {
+        let mut rx = {
+            let mut sync = self.turn_sync.lock().expect("turn sync lock");
+            sync.closed = true;
+            self.bump_phase_gen(&mut sync);
+            self.phase_tx.subscribe()
+        };
         self.cancel_active_turn();
+
+        // Wait until TurnPhase is Idle so even a concurrent submit_prompt that set
+        // Running before registering active_turn_task finishes or aborts cleanly.
+        loop {
+            let (is_idle, seen_gen) = {
+                let sync = self.turn_sync.lock().expect("turn sync lock");
+                (matches!(sync.phase, TurnPhase::Idle), sync.phase_gen)
+            };
+            if is_idle {
+                break;
+            }
+            if rx.wait_for(|&gen| gen != seen_gen).await.is_err() {
+                break;
+            }
+        }
+
         let pending_task = self.active_turn_task.lock().await.take();
         if let Some(handle) = pending_task {
             let _ = handle.await;
@@ -748,29 +877,56 @@ impl SessionHandle {
             let mut sync = self.turn_sync.lock().expect("turn sync lock");
             sync.queued_steers.clear();
         }
-        let mut st = self.core.lock().await;
-        let writer_res = st.writer.shutdown().await;
-        let mcp = st
-            .mcp
-            .take()
-            .ok_or_else(|| RworkerError::Runtime("session MCP pool already extracted".to_string()))?;
-        writer_res?;
+        let (writer_res, mcp_opt, snapshot) = {
+            let mut st = self.core.lock().await;
+            let writer_res = st.writer.shutdown().await;
+            let mcp_opt = st.mcp.take();
+            let snapshot = (
+                st.persistence_session_id.clone(),
+                st.transcript_path.clone(),
+                st.cwd.clone(),
+                st.frozen_system_prompt.clone(),
+                st.frozen_tools_raw.clone(),
+                st.skills.clone(),
+                st.history.clone(),
+                st.metas.clone(),
+                st.metrics.clone(),
+                st.settings.clone(),
+                st.builtin.clone(),
+                st.circuit_breaker.clone(),
+            );
+            (writer_res, mcp_opt, snapshot)
+        };
+        if let Err(err) = writer_res {
+            if let Some(mcp) = mcp_opt {
+                crate::manager::shutdown_mcp_arc(mcp, &self.session_id).await;
+            }
+            return Err(err);
+        }
+        let mcp = mcp_opt.ok_or_else(|| {
+            RworkerError::Runtime("session MCP pool already extracted".to_string())
+        })?;
         Ok(WarmSessionState {
             session_id: self.session_id.clone(),
-            persistence_session_id: st.persistence_session_id.clone(),
-            transcript_path: st.transcript_path.clone(),
-            cwd: st.cwd.clone(),
-            frozen_system_prompt: st.frozen_system_prompt.clone(),
-            frozen_tools_raw: st.frozen_tools_raw.clone(),
-            skills: st.skills.clone(),
-            history: st.history.clone(),
-            metas: st.metas.clone(),
-            metrics: st.metrics.clone(),
-            settings: st.settings.clone(),
-            builtin: st.builtin.clone(),
+            persistence_session_id: snapshot.0,
+            transcript_path: snapshot.1,
+            cwd: snapshot.2,
+            frozen_system_prompt: snapshot.3,
+            frozen_tools_raw: snapshot.4,
+            skills: snapshot.5,
+            history: snapshot.6,
+            metas: snapshot.7,
+            metrics: snapshot.8,
+            settings: snapshot.9,
+            builtin: snapshot.10,
             mcp,
-            circuit_breaker: st.circuit_breaker.clone(),
+            circuit_breaker: snapshot.11,
         })
+    }
+
+    fn bump_phase_gen(&self, sync: &mut TurnSyncState) {
+        sync.phase_gen = sync.phase_gen.wrapping_add(1);
+        let _ = self.phase_tx.send(sync.phase_gen);
     }
 
     fn next_turn_id(&self) -> String {
@@ -1283,9 +1439,9 @@ impl SessionHandle {
             let mut sync = self.turn_sync.lock().expect("turn sync lock");
             if matches!(&sync.phase, TurnPhase::Finishing { turn_id: tid } if tid == &turn_id) {
                 sync.phase = TurnPhase::Idle;
+                self.bump_phase_gen(&mut sync);
             }
         }
-        self.phase_notify.notify_waiters();
     }
 }
 

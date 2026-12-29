@@ -682,6 +682,9 @@ fn bound_mcp_detail_if_large(detail: IpcToolCallDetail, max_chars: usize) -> Ipc
 /// and validates that the referenced spill path resides under `spill_root_dir`
 /// for `call_id`, preventing false positives when reading source files that
 /// contain the marker literal.
+///
+/// Scans all occurrences of the marker prefix so a literal prefix appearing
+/// earlier in file content never masks a real spill marker later in output.
 pub fn detect_builtin_spill(
     output: &str,
     spill_root_dir: &std::path::Path,
@@ -691,37 +694,41 @@ pub fn detect_builtin_spill(
     const MID: &str = " chars omitted; full output saved to ";
     const SUFFIX: &str = " lines total)] ...\n";
 
-    let Some(start) = output.find(PREFIX) else {
-        return (false, None);
-    };
-    let rest = &output[start + PREFIX.len()..];
-    let Some(mid_pos) = rest.find(MID) else {
-        return (false, None);
-    };
-    let omitted = &rest[..mid_pos];
-    if omitted.is_empty() || !omitted.bytes().all(|b| b.is_ascii_digit()) {
-        return (false, None);
-    }
-    let after_mid = &rest[mid_pos + MID.len()..];
-    let Some(suffix_pos) = after_mid.find(SUFFIX) else {
-        return (false, None);
-    };
-    let path_and_lines = &after_mid[..suffix_pos];
-    let Some((path_str, lines_str)) = path_and_lines.rsplit_once(" (") else {
-        return (false, None);
-    };
-    if lines_str.is_empty() || !lines_str.bytes().all(|b| b.is_ascii_digit()) {
-        return (false, None);
-    }
-    let path = std::path::Path::new(path_str);
-    if !path.starts_with(spill_root_dir) {
-        return (false, None);
-    }
     let expected_name = format!("{}.log", call_id.replace(['/', '\\', '\0'], "_"));
-    if path.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str()) {
-        return (false, None);
+    let mut search_from = 0usize;
+    while let Some(rel) = output[search_from..].find(PREFIX) {
+        let start = search_from + rel;
+        let rest = &output[start + PREFIX.len()..];
+        search_from = start + PREFIX.len();
+
+        let Some(mid_pos) = rest.find(MID) else {
+            continue;
+        };
+        let omitted = &rest[..mid_pos];
+        if omitted.is_empty() || !omitted.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let after_mid = &rest[mid_pos + MID.len()..];
+        let Some(suffix_pos) = after_mid.find(SUFFIX) else {
+            continue;
+        };
+        let path_and_lines = &after_mid[..suffix_pos];
+        let Some((path_str, lines_str)) = path_and_lines.rsplit_once(" (") else {
+            continue;
+        };
+        if lines_str.is_empty() || !lines_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = std::path::Path::new(path_str);
+        if !path.starts_with(spill_root_dir) {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str()) {
+            continue;
+        }
+        return (true, Some(path_str.to_string()));
     }
-    (true, Some(path_str.to_string()))
+    (false, None)
 }
 
 fn emit_tool_call_item(

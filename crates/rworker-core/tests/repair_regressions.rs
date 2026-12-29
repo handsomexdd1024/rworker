@@ -1419,4 +1419,299 @@ fn f8_f9_f10_unit_regressions() {
         (false, None)
     );
     assert_eq!(detect_builtin_spill(real, root, "call_2"), (false, None));
+
+    // R5: literal PREFIX earlier in file content must not mask a real spill marker later.
+    let prefix_then_real = format!(
+        "fn example() {{ let s = \"\\n... [output truncated: fake\"; }}\n{real}"
+    );
+    assert_eq!(
+        detect_builtin_spill(&prefix_then_real, root, "call_1"),
+        (true, Some("/tmp/rworker-spill/sess/call_1.log".to_string()))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R1: Steer during close/Finishing never hangs and closed handle rejects steers.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn r1_steer_rejects_after_close_and_finishing_race_never_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("repo");
+    let tdir = dir.path().join("transcripts");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&tdir).unwrap();
+
+    for iter in 0..10 {
+        let (factory, _) = ScriptedFactory::new(vec![ScriptedStep::ok(vec![
+            LlmStreamEvent::ItemDone(msg_item("m1", "quick")),
+            LlmStreamEvent::Completed {
+                response_id: format!("r{iter}"),
+                usage: usage(10, 0, 5),
+            },
+        ])]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let hub = RuntimeHub::with_options(tdir.clone(), tx, RuntimeOverrides::default(), factory).unwrap();
+        init_hub(&hub, &mut rx, vec![]).await;
+
+        let sid = format!("r1-race-{iter}");
+        hub.handle_request(IpcRequest::SessionOpen {
+            request_id: "open".to_string(),
+            session_id: sid.clone(),
+            config: base_config(&cwd),
+            persistence: None,
+            history: HistoryReplayMode::Skip,
+        })
+        .await;
+        recv_until(&mut rx, |ev| matches!(ev, IpcOutbound::Event { payload: SessionEventPayload::SessionReady { .. }, .. })).await;
+        let handle = hub.session(&sid).await.unwrap();
+
+        let h_prompt = handle.clone();
+        let h_steer = handle.clone();
+        let h_close = handle.clone();
+
+        // Race prompt, steer, and close concurrently; must ALWAYS terminate within timeout.
+        tokio::time::timeout(Duration::from_secs(3), async move {
+            let t1 = tokio::spawn(async move {
+                h_prompt
+                    .submit_prompt(
+                        "p1".to_string(),
+                        IpcPromptInput::Message {
+                            content: vec![IpcContentBlock::Text {
+                                text: "hi".to_string(),
+                            }],
+                        },
+                        false,
+                    )
+                    .await;
+            });
+            let t2 = tokio::spawn(async move {
+                h_steer
+                    .submit_steer(
+                        "s1".to_string(),
+                        vec![IpcContentBlock::Text {
+                            text: "steer".to_string(),
+                        }],
+                    )
+                    .await;
+            });
+            let t3 = tokio::spawn(async move {
+                let _ = h_close.close_and_extract().await;
+            });
+            let _ = tokio::join!(t1, t2, t3);
+        })
+        .await
+        .expect("concurrent prompt/steer/close must never hang");
+
+        // Closed handle must reject subsequent steer with session_closed.
+        let _ = drain_available(&mut rx).await;
+        handle
+            .submit_steer(
+                "s-after".to_string(),
+                vec![IpcContentBlock::Text {
+                    text: "late".to_string(),
+                }],
+            )
+            .await;
+        let evs = recv_until(&mut rx, |ev| matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::PromptResult { client_message_id, .. },
+                ..
+            } if client_message_id == "s-after"
+        )).await;
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::PromptResult {
+                    client_message_id,
+                    result: IpcPromptResult::Failed { error }
+                },
+                ..
+            } if client_message_id == "s-after" && error.code.as_deref() == Some("session_closed")
+        )));
+        hub.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R2: Concurrent prompt + close never leaves SessionClosed before terminal
+//     TurnState and never starts a ghost turn after close.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn r2_concurrent_prompt_and_close_preserve_terminal_event_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("repo");
+    let tdir = dir.path().join("transcripts");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&tdir).unwrap();
+
+    for iter in 0..15 {
+        let (factory, _) = ScriptedFactory::new(vec![ScriptedStep::ok(vec![
+            LlmStreamEvent::ItemDone(fn_call("fc1", "c1", "bash", json!({"command": "sleep 0.1"}))),
+            LlmStreamEvent::Completed {
+                response_id: format!("r{iter}"),
+                usage: usage(10, 0, 5),
+            },
+        ])]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(RuntimeHub::with_options(tdir.clone(), tx, RuntimeOverrides::default(), factory).unwrap());
+        init_hub(&hub, &mut rx, vec![]).await;
+
+        let sid = format!("r2-race-{iter}");
+        hub.handle_request(IpcRequest::SessionOpen {
+            request_id: "open".to_string(),
+            session_id: sid.clone(),
+            config: base_config(&cwd),
+            persistence: None,
+            history: HistoryReplayMode::Skip,
+        })
+        .await;
+        recv_until(&mut rx, |ev| matches!(ev, IpcOutbound::Event { payload: SessionEventPayload::SessionReady { .. }, .. })).await;
+
+        let h1 = hub.clone();
+        let h2 = hub.clone();
+        let sid1 = sid.clone();
+        let sid2 = sid.clone();
+        let ((), ()) = tokio::join!(
+            h1.handle_request(IpcRequest::SessionPrompt {
+                session_id: sid1,
+                client_message_id: "p1".to_string(),
+                input: IpcPromptInput::Message {
+                    content: vec![IpcContentBlock::Text {
+                        text: "go".to_string(),
+                    }],
+                },
+                clear_pending_permissions: false,
+            }),
+            h2.handle_request(IpcRequest::SessionClose {
+                request_id: "close".to_string(),
+                session_id: sid2,
+            })
+        );
+
+        let evs = recv_until(&mut rx, |ev| matches!(
+            ev,
+            IpcOutbound::RequestCompleted { request_id } if request_id == "close"
+        )).await;
+
+        if let Some(closed_idx) = evs.iter().position(|ev| matches!(
+            ev,
+            IpcOutbound::Event { payload: SessionEventPayload::SessionClosed { .. }, .. }
+        )) {
+            let started_before = evs[..closed_idx].iter().any(|ev| matches!(
+                ev,
+                IpcOutbound::Event { payload: SessionEventPayload::TurnState { state, .. }, .. } if state == "started"
+            ));
+            if started_before {
+                let terminal_before = evs[..closed_idx].iter().any(|ev| matches!(
+                    ev,
+                    IpcOutbound::Event { payload: SessionEventPayload::TurnState { state, .. }, .. }
+                        if matches!(state.as_str(), "completed" | "failed" | "canceled")
+                ));
+                assert!(terminal_before, "iter {iter}: TurnState terminal must precede SessionClosed");
+            }
+            let any_turn_after = evs[closed_idx + 1..].iter().any(|ev| matches!(
+                ev,
+                IpcOutbound::Event { payload: SessionEventPayload::TurnState { .. }, .. }
+                    | IpcOutbound::Event { payload: SessionEventPayload::TimelineItem { .. }, .. }
+            ));
+            assert!(!any_turn_after, "iter {iter}: no TurnState/TimelineItem may arrive after SessionClosed");
+        }
+        hub.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R3: Two distinct live IPC session_ids cannot share one persistence_session_id,
+//     and concurrent close(old_ipc) + open(new_ipc, same persist_id) serialize
+//     cleanly onto the warm cache with a single MCP connection and header.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn r3_persistence_lock_prevents_dual_live_and_serializes_close_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("repo");
+    let tdir = dir.path().join("transcripts");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&tdir).unwrap();
+
+    let (mcp_url, mcp_state) = start_mock_mcp_server(None).await;
+    let (factory, _) = ScriptedFactory::new(vec![]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let hub = Arc::new(RuntimeHub::with_options(tdir.clone(), tx, RuntimeOverrides::default(), factory).unwrap());
+    init_hub(&hub, &mut rx, vec![]).await;
+
+    let persist_ref = Some(IpcPersistence {
+        version: 1,
+        data: IpcPersistenceData {
+            session_id: "r3-shared-persist".to_string(),
+            transcript_path: None,
+        },
+    });
+    let mut cfg = base_config(&cwd);
+    cfg.mcp_servers.insert(
+        "mock".to_string(),
+        IpcMcpServerConfig::Http {
+            url: mcp_url,
+            headers: BTreeMap::new(),
+            always_load: true,
+        },
+    );
+
+    hub.handle_request(IpcRequest::SessionOpen {
+        request_id: "open-1".to_string(),
+        session_id: "ipc-one".to_string(),
+        config: cfg.clone(),
+        persistence: persist_ref.clone(),
+        history: HistoryReplayMode::Skip,
+    })
+    .await;
+    recv_until(&mut rx, |ev| matches!(ev, IpcOutbound::Event { payload: SessionEventPayload::SessionReady { .. }, .. })).await;
+
+    // Second live IPC session_id sharing the SAME persistence_session_id MUST be rejected!
+    hub.handle_request(IpcRequest::SessionOpen {
+        request_id: "open-dup".to_string(),
+        session_id: "ipc-two".to_string(),
+        config: cfg.clone(),
+        persistence: persist_ref.clone(),
+        history: HistoryReplayMode::Skip,
+    })
+    .await;
+    let dup_evs = recv_until(&mut rx, |ev| matches!(
+        ev,
+        IpcOutbound::RequestFailed { request_id, .. } if request_id == "open-dup"
+    )).await;
+    assert!(dup_evs.iter().any(|ev| matches!(
+        ev,
+        IpcOutbound::RequestFailed { error, .. } if error.message.contains("already open")
+    )));
+
+    // Now race close(ipc-one) with open(ipc-two, same persist_id) -> both hold sorted lock keys.
+    let h1 = hub.clone();
+    let h2 = hub.clone();
+    let ((), ()) = tokio::join!(
+        h1.handle_request(IpcRequest::SessionClose {
+            request_id: "close-1".to_string(),
+            session_id: "ipc-one".to_string(),
+        }),
+        h2.handle_request(IpcRequest::SessionOpen {
+            request_id: "open-2".to_string(),
+            session_id: "ipc-two".to_string(),
+            config: cfg,
+            persistence: persist_ref,
+            history: HistoryReplayMode::Skip,
+        })
+    );
+    let _ = drain_available(&mut rx).await;
+    // Regardless of which won the mutex first, MCP tools/list must ONLY have been called once
+    // and JSONL must contain exactly ONE SessionHeader!
+    assert_eq!(mcp_state.tools_list_calls.load(Ordering::SeqCst), 1);
+    let disk = std::fs::read_to_string(tdir.join("r3-shared-persist.jsonl")).unwrap();
+    let headers = disk
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<TranscriptRecord>(l).unwrap())
+        .filter(|r| matches!(r, TranscriptRecord::SessionHeader(_)))
+        .count();
+    assert_eq!(headers, 1);
+    hub.shutdown().await;
 }

@@ -41,6 +41,11 @@ pub struct RuntimeManager {
     driver_factory: Arc<dyn LlmDriverFactory>,
     tx: mpsc::UnboundedSender<IpcOutbound>,
     sessions: RwLock<HashMap<String, Arc<SessionHandle>>>,
+    /// Maps active `persistence_session_id` -> owning live IPC `session_id` so
+    /// two live sessions can never share one transcript writer and `SessionClose`
+    /// can lock the exact same sorted `[session_id, persistence_session_id]` keys
+    /// as `SessionOpen`.
+    live_persistence_owners: Mutex<HashMap<String, String>>,
     /// Keyed by stable `persistence_session_id` (not transient IPC `session_id`).
     warm_cache: Mutex<HashMap<String, WarmSessionState>>,
     /// Per-session async mutexes serializing concurrent open/close operations.
@@ -95,6 +100,7 @@ impl RuntimeManager {
             driver_factory,
             tx,
             sessions: RwLock::new(HashMap::new()),
+            live_persistence_owners: Mutex::new(HashMap::new()),
             warm_cache: Mutex::new(HashMap::new()),
             session_locks: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(Vec::new()),
@@ -204,12 +210,35 @@ impl RuntimeManager {
                 request_id,
                 session_id,
             } => {
-                let _guard = self
-                    .lock_session_keys(std::slice::from_ref(&session_id))
-                    .await;
+                // Resolve persistence_session_id BEFORE acquiring locks so SessionClose
+                // locks the exact same sorted [session_id, persistence_session_id] key
+                // set as SessionOpen, preventing dual-writer/warm-cache races.
+                let persist_hint = {
+                    let map = self
+                        .live_persistence_owners
+                        .lock()
+                        .expect("live owners lock");
+                    map.iter()
+                        .find_map(|(pk, owner)| (owner == &session_id).then(|| pk.clone()))
+                };
+                let lock_keys = match persist_hint {
+                    Some(pk) => vec![session_id.clone(), pk],
+                    None => vec![session_id.clone()],
+                };
+                let _guard = self.lock_session_keys(&lock_keys).await;
                 let removed = self.sessions.write().await.remove(&session_id);
                 if let Some(handle) = removed {
                     let persist_key = handle.persistence_session_id().await;
+                    {
+                        let mut owners = self
+                            .live_persistence_owners
+                            .lock()
+                            .expect("live owners lock");
+                        if owners.get(&persist_key).map(String::as_str) == Some(session_id.as_str())
+                        {
+                            owners.remove(&persist_key);
+                        }
+                    }
                     let extract_res = handle.close_and_extract().await;
                     // Drop the Arc<SessionHandle> BEFORE calling Arc::try_unwrap(warm.mcp).
                     drop(handle);
@@ -381,6 +410,10 @@ impl RuntimeManager {
             let mut map = self.sessions.write().await;
             map.drain().collect()
         };
+        self.live_persistence_owners
+            .lock()
+            .expect("live owners lock")
+            .clear();
         for (sid, handle) in open_sessions {
             let extract_res = handle.close_and_extract().await;
             // Drop handle BEFORE Arc::try_unwrap(warm.mcp).
@@ -488,6 +521,22 @@ impl RuntimeManager {
             return Ok(());
         }
 
+        // Prevent two distinct live IPC session_ids from sharing one persistence_session_id
+        // and opening duplicate writers against the same JSONL transcript.
+        if let Some(other_ipc) = self
+            .live_persistence_owners
+            .lock()
+            .expect("live owners lock")
+            .get(&persistence_session_id)
+            .cloned()
+        {
+            if other_ipc != session_id {
+                return Err(RworkerError::Runtime(format!(
+                    "persistence session '{persistence_session_id}' is already open under session '{other_ipc}'"
+                )));
+            }
+        }
+
         // 2. Warm in-memory cache hit keyed by persistence_session_id.
         let cached = self
             .warm_cache
@@ -586,6 +635,10 @@ impl RuntimeManager {
                 .write()
                 .await
                 .insert(session_id.to_string(), handle.clone());
+            self.live_persistence_owners
+                .lock()
+                .expect("live owners lock")
+                .insert(persistence_session_id, session_id.to_string());
             handle.emit_open_sequence(request_id, &caps, replay).await;
             return Ok(());
         }
@@ -631,17 +684,25 @@ impl RuntimeManager {
                 };
                 if recovered.healed_unclosed_batch {
                     if let Some(last) = recovered.entries.last() {
-                        writer.append(&TranscriptRecord::TurnEntry {
+                        if let Err(err) = writer.append(&TranscriptRecord::TurnEntry {
                             entry: last.clone(),
-                        })?;
-                        writer.flush().await?;
+                        }) {
+                            let _ = writer.shutdown().await;
+                            shutdown_mcp_arc(mcp, session_id).await;
+                            return Err(err);
+                        }
+                        if let Err(err) = writer.flush().await {
+                            let _ = writer.shutdown().await;
+                            shutdown_mcp_arc(mcp, session_id).await;
+                            return Err(err);
+                        }
                     }
                 }
                 let metrics =
                     SessionMetricsState::from_history_and_metas(&recovered.entries, &recovered.metas);
                 let warm = WarmSessionState {
                     session_id: session_id.to_string(),
-                    persistence_session_id,
+                    persistence_session_id: persistence_session_id.clone(),
                     transcript_path: Some(path.clone()),
                     cwd,
                     frozen_system_prompt: recovered.header.frozen_system_prompt,
@@ -660,6 +721,10 @@ impl RuntimeManager {
                     .write()
                     .await
                     .insert(session_id.to_string(), handle.clone());
+                self.live_persistence_owners
+                    .lock()
+                    .expect("live owners lock")
+                    .insert(persistence_session_id, session_id.to_string());
                 handle.emit_open_sequence(request_id, &caps, replay).await;
                 return Ok(());
             }
@@ -740,7 +805,7 @@ impl RuntimeManager {
 
         let warm = WarmSessionState {
             session_id: session_id.to_string(),
-            persistence_session_id,
+            persistence_session_id: persistence_session_id.clone(),
             transcript_path,
             cwd,
             frozen_system_prompt,
@@ -759,6 +824,10 @@ impl RuntimeManager {
             .write()
             .await
             .insert(session_id.to_string(), handle.clone());
+        self.live_persistence_owners
+            .lock()
+            .expect("live owners lock")
+            .insert(persistence_session_id, session_id.to_string());
         handle.emit_open_sequence(request_id, &caps, replay).await;
         Ok(())
     }
@@ -831,7 +900,7 @@ impl RuntimeManager {
     }
 }
 
-async fn shutdown_mcp_arc(mcp: Arc<McpManager>, label: &str) {
+pub(crate) async fn shutdown_mcp_arc(mcp: Arc<McpManager>, label: &str) {
     match Arc::try_unwrap(mcp) {
         Ok(owned) => owned.shutdown().await,
         Err(shared) => {
