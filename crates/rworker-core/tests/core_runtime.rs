@@ -1695,11 +1695,14 @@ async fn real_responses_driver_end_to_end_via_local_mock() {
         *captured_sessions.lock().unwrap(),
         vec!["sess-e2e".to_string()]
     );
-    let body = &captured_bodies.lock().unwrap()[0];
-    assert_eq!(body["store"], false);
-    assert_eq!(body["stream"], true);
-    assert!(body.get("previous_response_id").is_none());
-    assert_eq!(body["prompt_cache_key"], "sess-e2e");
+    {
+        let bodies = captured_bodies.lock().unwrap();
+        let body = &bodies[0];
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["prompt_cache_key"], "sess-e2e");
+    }
 
     hub.shutdown().await;
 }

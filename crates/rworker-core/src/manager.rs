@@ -10,11 +10,12 @@ use std::time::Duration;
 use rworker_mcp::McpManager;
 use rworker_tools::{build_frozen_system_prompt, discover_skills, BuiltInToolRegistry};
 use rworker_wire::{
-    freeze_responses_tools, HistoryReplayMode, IpcError, IpcModel, IpcOutbound, IpcRequest,
-    IpcSessionConfig, PromptFreezeInput, RworkerError, SessionEventPayload, SessionHeader,
-    ToolDefinition, TranscriptRecord, IPC_PROTOCOL_VERSION,
+    freeze_responses_tools, is_safe_session_id, HistoryReplayMode, IpcError, IpcModel, IpcOutbound,
+    IpcPersistence, IpcRequest, IpcSessionConfig, PromptFreezeInput, RworkerError,
+    SessionEventPayload, SessionHeader, ToolDefinition, TranscriptRecord, WireError,
+    IPC_PROTOCOL_VERSION,
 };
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::batch::EventEmitter;
@@ -28,7 +29,7 @@ use crate::session::{
 };
 use crate::transcript::{
     list_transcript_summaries, load_and_recover_transcript, resolve_session_transcript_path,
-    spawn_transcript_writer,
+    spawn_transcript_writer, TranscriptWriterHandle,
 };
 
 /// Shared runtime manager multiplexing all active `SessionActor` instances.
@@ -40,7 +41,10 @@ pub struct RuntimeManager {
     driver_factory: Arc<dyn LlmDriverFactory>,
     tx: mpsc::UnboundedSender<IpcOutbound>,
     sessions: RwLock<HashMap<String, Arc<SessionHandle>>>,
+    /// Keyed by stable `persistence_session_id` (not transient IPC `session_id`).
     warm_cache: Mutex<HashMap<String, WarmSessionState>>,
+    /// Per-session async mutexes serializing concurrent open/close operations.
+    session_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     capabilities: Mutex<Vec<String>>,
     extra_default_models: Mutex<Vec<IpcModel>>,
     in_flight_requests: Mutex<HashMap<String, CancellationToken>>,
@@ -92,6 +96,7 @@ impl RuntimeManager {
             tx,
             sessions: RwLock::new(HashMap::new()),
             warm_cache: Mutex::new(HashMap::new()),
+            session_locks: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(Vec::new()),
             extra_default_models: Mutex::new(extract_default_extra_models(None)),
             in_flight_requests: Mutex::new(HashMap::new()),
@@ -144,7 +149,11 @@ impl RuntimeManager {
                 });
             }
             IpcRequest::Catalog { request_id, .. } => {
-                let extras = self.extra_default_models.lock().expect("models lock").clone();
+                let extras = self
+                    .extra_default_models
+                    .lock()
+                    .expect("models lock")
+                    .clone();
                 let catalog = build_catalog(&self.overrides, &extras);
                 let _ = self.tx.send(IpcOutbound::Catalog { request_id, catalog });
             }
@@ -181,11 +190,11 @@ impl RuntimeManager {
                 history,
             } => {
                 let cancel = self.register_request(&request_id);
-                let res = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(RworkerError::Runtime("request canceled".to_string())),
-                    r = self.open_session(&request_id, &session_id, config, persistence, history) => r,
-                };
+                // Pass `cancel` into `open_session` instead of dropping the future in
+                // `tokio::select!` so MCP pools and warm cache entries are always cleaned up.
+                let res = self
+                    .open_session(&request_id, &session_id, config, persistence, history, cancel)
+                    .await;
                 self.finish_request(&request_id);
                 if let Err(err) = res {
                     self.send_failed(request_id, "session_open_failed", err.to_string());
@@ -195,17 +204,24 @@ impl RuntimeManager {
                 request_id,
                 session_id,
             } => {
+                let _guard = self
+                    .lock_session_keys(std::slice::from_ref(&session_id))
+                    .await;
                 let removed = self.sessions.write().await.remove(&session_id);
                 if let Some(handle) = removed {
-                    match handle.close_and_extract().await {
+                    let persist_key = handle.persistence_session_id().await;
+                    let extract_res = handle.close_and_extract().await;
+                    // Drop the Arc<SessionHandle> BEFORE calling Arc::try_unwrap(warm.mcp).
+                    drop(handle);
+                    match extract_res {
                         Ok(warm) => {
                             if warm.settings.persist {
                                 self.warm_cache
                                     .lock()
                                     .expect("warm cache lock")
-                                    .insert(session_id.clone(), warm);
-                            } else if let Ok(mcp) = Arc::try_unwrap(warm.mcp) {
-                                mcp.shutdown().await;
+                                    .insert(persist_key, warm);
+                            } else {
+                                shutdown_mcp_arc(warm.mcp, &session_id).await;
                             }
                         }
                         Err(err) => {
@@ -306,7 +322,11 @@ impl RuntimeManager {
                     );
                     return;
                 };
-                let extras = self.extra_default_models.lock().expect("models lock").clone();
+                let extras = self
+                    .extra_default_models
+                    .lock()
+                    .expect("models lock")
+                    .clone();
                 match handle.configure(&changes, &extras).await {
                     Ok(()) => {
                         let _ = self.tx.send(IpcOutbound::RequestCompleted { request_id });
@@ -326,7 +346,13 @@ impl RuntimeManager {
                 ..
             } => {
                 if let Some(handle) = self.session(&session_id).await {
-                    handle.resolve_approval(&permission_id, decision, updated_input, message, interrupt);
+                    handle.resolve_approval(
+                        &permission_id,
+                        decision,
+                        updated_input,
+                        message,
+                        interrupt,
+                    );
                 }
             }
             IpcRequest::RequestCancel { request_id } => {
@@ -348,28 +374,50 @@ impl RuntimeManager {
         }
     }
 
-    /// Gracefully cancels active turns, flushes all JSONL writers, and shuts down MCP pools.
+    /// Gracefully cancels active turns, awaits turn exit, flushes all JSONL writers,
+    /// and shuts down every live and warm-cached MCP pool.
     pub async fn shutdown(&self) {
         let open_sessions: Vec<(String, Arc<SessionHandle>)> = {
             let mut map = self.sessions.write().await;
             map.drain().collect()
         };
-        for (_, handle) in open_sessions {
-            if let Ok(warm) = handle.close_and_extract().await {
-                if let Ok(mcp) = Arc::try_unwrap(warm.mcp) {
-                    mcp.shutdown().await;
-                }
+        for (sid, handle) in open_sessions {
+            let extract_res = handle.close_and_extract().await;
+            // Drop handle BEFORE Arc::try_unwrap(warm.mcp).
+            drop(handle);
+            if let Ok(warm) = extract_res {
+                shutdown_mcp_arc(warm.mcp, &sid).await;
             }
         }
-        let warm_entries: Vec<WarmSessionState> = {
+        let warm_entries: Vec<(String, WarmSessionState)> = {
             let mut cache = self.warm_cache.lock().expect("warm cache lock");
-            cache.drain().map(|(_, v)| v).collect()
+            cache.drain().collect()
         };
-        for warm in warm_entries {
-            if let Ok(mcp) = Arc::try_unwrap(warm.mcp) {
-                mcp.shutdown().await;
-            }
+        for (key, warm) in warm_entries {
+            shutdown_mcp_arc(warm.mcp, &key).await;
         }
+    }
+
+    async fn lock_session_keys(&self, keys: &[String]) -> Vec<OwnedMutexGuard<()>> {
+        let mut unique: Vec<String> = keys.to_vec();
+        unique.sort();
+        unique.dedup();
+        let locks: Vec<Arc<AsyncMutex<()>>> = {
+            let mut map = self.session_locks.lock().expect("session_locks lock");
+            unique
+                .into_iter()
+                .map(|k| {
+                    map.entry(k)
+                        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                        .clone()
+                })
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            guards.push(lock.lock_owned().await);
+        }
+        guards
     }
 
     async fn open_session(
@@ -377,47 +425,162 @@ impl RuntimeManager {
         request_id: &str,
         session_id: &str,
         config: IpcSessionConfig,
-        persistence: Option<rworker_wire::IpcPersistence>,
+        persistence: Option<IpcPersistence>,
         history_mode: HistoryReplayMode,
+        cancel: CancellationToken,
     ) -> Result<(), RworkerError> {
-        let extras = self.extra_default_models.lock().expect("models lock").clone();
+        if cancel.is_cancelled() {
+            return Err(RworkerError::Runtime("request canceled".to_string()));
+        }
+
+        // Resolve and validate (persistence_session_id, transcript_path) up front
+        // for ALL open paths (live, warm, cold, fresh).
+        let (persistence_session_id, transcript_path) = if config.persist {
+            let (pid, path) = resolve_session_transcript_path(
+                &self.transcripts_dir,
+                session_id,
+                persistence.as_ref(),
+            )?;
+            (pid, Some(path))
+        } else {
+            let pid = persistence
+                .as_ref()
+                .map(|p| p.data.session_id.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(session_id)
+                .to_string();
+            if !is_safe_session_id(&pid) {
+                return Err(RworkerError::Wire(WireError::PathTraversal(format!(
+                    "unsafe session id '{pid}'"
+                ))));
+            }
+            (pid, None)
+        };
+
+        // Serialize concurrent open/close operations for both runtime and persistence keys.
+        let _guards = self
+            .lock_session_keys(&[session_id.to_string(), persistence_session_id.clone()])
+            .await;
+
+        if cancel.is_cancelled() {
+            return Err(RworkerError::Runtime("request canceled".to_string()));
+        }
+
+        let extras = self
+            .extra_default_models
+            .lock()
+            .expect("models lock")
+            .clone();
         let caps = self.capabilities.lock().expect("caps lock").clone();
         let emit_metrics = caps.iter().any(|c| c == "session.metrics");
-        let new_settings = SessionSettings::from_ipc(&config, &self.overrides, &extras)?;
         let replay = history_mode == HistoryReplayMode::Replay;
 
-        // 1. Live session already open: hot-swap MCP HTTP headers only.
+        // 1. Live session already open under this IPC session_id: hot-swap MCP HTTP headers only.
         if let Some(existing) = self.session(session_id).await {
+            let new_settings = SessionSettings::from_ipc(&config, &self.overrides, &extras)?;
             existing
                 .warm_reopen_update(&config.mcp_servers, new_settings, emit_metrics)
                 .await?;
+            if cancel.is_cancelled() {
+                return Err(RworkerError::Runtime("request canceled".to_string()));
+            }
             existing.emit_open_sequence(request_id, &caps, replay).await;
             return Ok(());
         }
 
-        // 2. Warm in-memory cache hit: hot-swap MCP HTTP headers, never reorder schema.
+        // 2. Warm in-memory cache hit keyed by persistence_session_id.
         let cached = self
             .warm_cache
             .lock()
             .expect("warm cache lock")
-            .remove(session_id);
+            .remove(&persistence_session_id);
         if let Some(mut warm) = cached {
+            let new_settings = match SessionSettings::from_ipc_with_fallback(
+                &config,
+                &self.overrides,
+                &extras,
+                Some(warm.settings.model.as_str()),
+                warm.settings.title.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.warm_cache
+                        .lock()
+                        .expect("warm cache lock")
+                        .insert(persistence_session_id, warm);
+                    return Err(err);
+                }
+            };
+
+            // Validate ALL MCP HTTP headers before mutating any live client.
+            let mut validated_headers: Vec<(String, rworker_wire::IpcMcpServerConfig)> = Vec::new();
             for (server_name, cfg) in &config.mcp_servers {
                 if let rworker_wire::IpcMcpServerConfig::Http { headers, .. } = cfg {
                     if warm.mcp.http_header_names(server_name).is_some() {
-                        warm.mcp
-                            .update_http_headers(server_name, headers)
-                            .map_err(|err| {
-                                RworkerError::Config(format!(
-                                    "failed to hot-update MCP HTTP headers for '{server_name}': {}",
-                                    err.message
-                                ))
-                            })?;
+                        if let Err(err) = rworker_mcp::parse_header_map(headers) {
+                            self.warm_cache
+                                .lock()
+                                .expect("warm cache lock")
+                                .insert(persistence_session_id, warm);
+                            return Err(RworkerError::Config(format!(
+                                "invalid MCP HTTP headers for '{server_name}': {}",
+                                err.message
+                            )));
+                        }
+                        validated_headers.push((server_name.clone(), cfg.clone()));
                     }
                 }
             }
+
+            // Spawn writer BEFORE committing header mutations or removing from cache.
+            let writer = if new_settings.persist {
+                match warm.transcript_path.clone().or(transcript_path) {
+                    Some(path) => match spawn_transcript_writer(path.clone()).await {
+                        Ok(w) => {
+                            warm.transcript_path = Some(path);
+                            w
+                        }
+                        Err(err) => {
+                            self.warm_cache
+                                .lock()
+                                .expect("warm cache lock")
+                                .insert(persistence_session_id, warm);
+                            return Err(err);
+                        }
+                    },
+                    None => TranscriptWriterHandle::noop(),
+                }
+            } else {
+                TranscriptWriterHandle::noop()
+            };
+
+            if cancel.is_cancelled() {
+                let _ = writer.shutdown().await;
+                self.warm_cache
+                    .lock()
+                    .expect("warm cache lock")
+                    .insert(persistence_session_id, warm);
+                return Err(RworkerError::Runtime("request canceled".to_string()));
+            }
+
+            for (server_name, cfg) in validated_headers {
+                if let rworker_wire::IpcMcpServerConfig::Http { headers, .. } = cfg {
+                    if let Err(err) = warm.mcp.update_http_headers(&server_name, &headers) {
+                        let _ = writer.shutdown().await;
+                        self.warm_cache
+                            .lock()
+                            .expect("warm cache lock")
+                            .insert(persistence_session_id, warm);
+                        return Err(RworkerError::Config(format!(
+                            "failed to hot-update MCP HTTP headers for '{server_name}': {}",
+                            err.message
+                        )));
+                    }
+                }
+            }
+
+            warm.session_id = session_id.to_string();
             warm.settings = new_settings;
-            let writer = spawn_transcript_writer(warm.transcript_path.clone()).await?;
             let handle = self.make_session_handle(warm, writer, emit_metrics);
             self.sessions
                 .write()
@@ -427,61 +590,83 @@ impl RuntimeManager {
             return Ok(());
         }
 
-        // 3. Cold open: resolve confined transcript path.
-        let (persistence_session_id, transcript_path) =
-            resolve_session_transcript_path(&self.transcripts_dir, session_id, persistence.as_ref())?;
-
-        // 3a. Cold recovery from existing append-only JSONL transcript.
-        if transcript_path.exists() {
-            let recovered = load_and_recover_transcript(&transcript_path, &self.transcripts_dir).await?;
-            let cwd = PathBuf::from(&recovered.header.cwd);
-            let skills = discover_skills(&cwd);
-            let mcp = Arc::new(
-                McpManager::connect_all(
-                    &config.mcp_servers,
-                    self.lo.clone(),
-                    self.ext.clone(),
-                    &cwd,
-                )
-                .await
-                .map_err(|e| RworkerError::Runtime(format!("MCP connection failed: {}", e.message)))?,
-            );
-            let writer = spawn_transcript_writer(transcript_path.clone()).await?;
-            if recovered.healed_unclosed_batch {
-                if let Some(last) = recovered.entries.last() {
-                    let _ = writer.append(&TranscriptRecord::TurnEntry {
-                        entry: last.clone(),
-                    });
-                    let _ = writer.flush().await;
+        // 3a. Cold recovery from existing append-only JSONL transcript (when persist == true).
+        if let Some(ref path) = transcript_path {
+            if path.exists() {
+                let recovered = load_and_recover_transcript(path, &self.transcripts_dir).await?;
+                if cancel.is_cancelled() {
+                    return Err(RworkerError::Runtime("request canceled".to_string()));
                 }
+                let new_settings = SessionSettings::from_ipc_with_fallback(
+                    &config,
+                    &self.overrides,
+                    &extras,
+                    Some(recovered.header.model.as_str()),
+                    recovered.header.title.as_deref(),
+                )?;
+                let cwd = PathBuf::from(&recovered.header.cwd);
+                let skills = discover_skills(&cwd);
+                let mcp = Arc::new(
+                    McpManager::connect_all(
+                        &config.mcp_servers,
+                        self.lo.clone(),
+                        self.ext.clone(),
+                        &cwd,
+                    )
+                    .await
+                    .map_err(|e| {
+                        RworkerError::Runtime(format!("MCP connection failed: {}", e.message))
+                    })?,
+                );
+                if cancel.is_cancelled() {
+                    shutdown_mcp_arc(mcp, session_id).await;
+                    return Err(RworkerError::Runtime("request canceled".to_string()));
+                }
+                let writer = match spawn_transcript_writer(path.clone()).await {
+                    Ok(w) => w,
+                    Err(err) => {
+                        shutdown_mcp_arc(mcp, session_id).await;
+                        return Err(err);
+                    }
+                };
+                if recovered.healed_unclosed_batch {
+                    if let Some(last) = recovered.entries.last() {
+                        writer.append(&TranscriptRecord::TurnEntry {
+                            entry: last.clone(),
+                        })?;
+                        writer.flush().await?;
+                    }
+                }
+                let metrics =
+                    SessionMetricsState::from_history_and_metas(&recovered.entries, &recovered.metas);
+                let warm = WarmSessionState {
+                    session_id: session_id.to_string(),
+                    persistence_session_id,
+                    transcript_path: Some(path.clone()),
+                    cwd,
+                    frozen_system_prompt: recovered.header.frozen_system_prompt,
+                    frozen_tools_raw: recovered.header.frozen_tools_raw,
+                    skills,
+                    history: recovered.entries,
+                    metas: recovered.metas,
+                    metrics,
+                    settings: new_settings,
+                    builtin: Arc::new(BuiltInToolRegistry::new()),
+                    mcp,
+                    circuit_breaker: CircuitBreaker::new(),
+                };
+                let handle = self.make_session_handle(warm, writer, emit_metrics);
+                self.sessions
+                    .write()
+                    .await
+                    .insert(session_id.to_string(), handle.clone());
+                handle.emit_open_sequence(request_id, &caps, replay).await;
+                return Ok(());
             }
-            let metrics = SessionMetricsState::from_metas(&recovered.metas);
-            let warm = WarmSessionState {
-                session_id: session_id.to_string(),
-                persistence_session_id,
-                transcript_path,
-                cwd,
-                frozen_system_prompt: recovered.header.frozen_system_prompt,
-                frozen_tools_raw: recovered.header.frozen_tools_raw,
-                skills,
-                history: recovered.entries,
-                metas: recovered.metas,
-                metrics,
-                settings: new_settings,
-                builtin: Arc::new(BuiltInToolRegistry::new()),
-                mcp,
-                circuit_breaker: CircuitBreaker::new(),
-            };
-            let handle = self.make_session_handle(warm, writer, emit_metrics);
-            self.sessions
-                .write()
-                .await
-                .insert(session_id.to_string(), handle.clone());
-            handle.emit_open_sequence(request_id, &caps, replay).await;
-            return Ok(());
         }
 
         // 3b. Fresh session: assemble frozen system prompt and byte-frozen tool list once.
+        let new_settings = SessionSettings::from_ipc(&config, &self.overrides, &extras)?;
         let cwd = PathBuf::from(&config.cwd);
         let skills = discover_skills(&cwd);
         let builtin = Arc::new(BuiltInToolRegistry::new());
@@ -495,32 +680,63 @@ impl RuntimeManager {
             .await
             .map_err(|e| RworkerError::Runtime(format!("MCP connection failed: {}", e.message)))?,
         );
+        if cancel.is_cancelled() {
+            shutdown_mcp_arc(mcp, session_id).await;
+            return Err(RworkerError::Runtime("request canceled".to_string()));
+        }
+
         let mut all_defs: Vec<ToolDefinition> = builtin.definitions();
         for entry in mcp.tools() {
             all_defs.push(entry.definition.clone());
         }
-        let frozen_tools_raw =
-            freeze_responses_tools(&all_defs).map_err(rworker_wire::WireError::from)?;
+        let frozen_tools_raw = match freeze_responses_tools(&all_defs) {
+            Ok(raw) => raw,
+            Err(err) => {
+                shutdown_mcp_arc(mcp, session_id).await;
+                return Err(RworkerError::Wire(WireError::from(err)));
+            }
+        };
+        // Embed persistence_session_id so frozen prompt matches LlmRequest x-session-id /
+        // prompt_cache_key across warm and cold reopens under any IPC session_id.
         let frozen_system_prompt = build_frozen_system_prompt(&PromptFreezeInput {
-            session_id: session_id.to_string(),
+            session_id: persistence_session_id.clone(),
             cwd: cwd.clone(),
             system_prompt: config.system_prompt.clone(),
             append_system_prompt: config.append_system_prompt.clone(),
         });
 
-        let header = SessionHeader {
-            schema_version: 1,
-            session_id: persistence_session_id.clone(),
-            cwd: cwd.display().to_string(),
-            model: new_settings.model.clone(),
-            created_at_ms: now_millis(),
-            frozen_system_prompt: frozen_system_prompt.clone(),
-            frozen_tools_raw: frozen_tools_raw.clone(),
-            title: new_settings.title.clone(),
+        let writer = if let Some(ref path) = transcript_path {
+            let header = SessionHeader {
+                schema_version: 1,
+                session_id: persistence_session_id.clone(),
+                cwd: cwd.display().to_string(),
+                model: new_settings.model.clone(),
+                created_at_ms: now_millis(),
+                frozen_system_prompt: frozen_system_prompt.clone(),
+                frozen_tools_raw: frozen_tools_raw.clone(),
+                title: new_settings.title.clone(),
+            };
+            let w = match spawn_transcript_writer(path.clone()).await {
+                Ok(w) => w,
+                Err(err) => {
+                    shutdown_mcp_arc(mcp, session_id).await;
+                    return Err(err);
+                }
+            };
+            if let Err(err) = w.append(&TranscriptRecord::SessionHeader(header)) {
+                let _ = w.shutdown().await;
+                shutdown_mcp_arc(mcp, session_id).await;
+                return Err(err);
+            }
+            if let Err(err) = w.flush().await {
+                let _ = w.shutdown().await;
+                shutdown_mcp_arc(mcp, session_id).await;
+                return Err(err);
+            }
+            w
+        } else {
+            TranscriptWriterHandle::noop()
         };
-        let writer = spawn_transcript_writer(transcript_path.clone()).await?;
-        writer.append(&TranscriptRecord::SessionHeader(header))?;
-        let _ = writer.flush().await;
 
         let warm = WarmSessionState {
             session_id: session_id.to_string(),
@@ -550,7 +766,7 @@ impl RuntimeManager {
     fn make_session_handle(
         &self,
         warm: WarmSessionState,
-        writer: crate::transcript::TranscriptWriterHandle,
+        writer: TranscriptWriterHandle,
         emit_metrics: bool,
     ) -> Arc<SessionHandle> {
         let tx = self.tx.clone();
@@ -612,5 +828,18 @@ impl RuntimeManager {
             .lock()
             .expect("in_flight lock")
             .remove(request_id);
+    }
+}
+
+async fn shutdown_mcp_arc(mcp: Arc<McpManager>, label: &str) {
+    match Arc::try_unwrap(mcp) {
+        Ok(owned) => owned.shutdown().await,
+        Err(shared) => {
+            tracing::warn!(
+                session = %label,
+                strong_count = Arc::strong_count(&shared),
+                "cannot shut down McpManager cleanly: extra Arc references still held"
+            );
+        }
     }
 }

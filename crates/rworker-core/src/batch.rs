@@ -73,6 +73,39 @@ where
     runs
 }
 
+/// Upper bound on live streamed bash output held in memory per tool call.
+const MAX_LIVE_BASH_OUTPUT_CHARS: usize = 32_000;
+
+/// Truncates a string to its UTF-8-safe last `max_chars` characters.
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let skip = count - max_chars;
+    s.char_indices()
+        .nth(skip)
+        .map(|(idx, _)| s[idx..].to_string())
+        .unwrap_or_default()
+}
+
+struct BashProgressState {
+    output: String,
+    throttler: StreamThrottler,
+}
+
+impl BashProgressState {
+    fn push_chunk(&mut self, chunk: &str) {
+        self.output.push_str(chunk);
+        if self.output.chars().count() > MAX_LIVE_BASH_OUTPUT_CHARS {
+            self.output = tail_chars(&self.output, MAX_LIVE_BASH_OUTPUT_CHARS);
+        }
+    }
+}
+
 /// Executes all `K` tool calls from an assistant turn and atomically returns
 /// all `K` `ToolCallOutput` entries in the original call order.
 pub async fn execute_tool_batch(
@@ -286,11 +319,15 @@ async fn execute_single_call(
             let resolution = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
-                    let mut gate = ctx.approval_gate.lock().expect("approval gate lock");
-                    gate.remove(&perm_id);
-                    (ctx.emit)(SessionEventPayload::ApprovalResolved {
-                        permission_id: perm_id,
-                    });
+                    let removed = {
+                        let mut gate = ctx.approval_gate.lock().expect("approval gate lock");
+                        gate.remove(&perm_id)
+                    };
+                    if removed {
+                        (ctx.emit)(SessionEventPayload::ApprovalResolved {
+                            permission_id: perm_id,
+                        });
+                    }
                     emit_tool_call_item(
                         &ctx.emit,
                         &call,
@@ -385,8 +422,8 @@ async fn execute_single_call(
         None,
     );
 
-    // Optional streaming progress sink with 30-50ms snapshot coalescing for bash.
-    let progress_sink = if call.name == "bash" {
+    // Optional streaming progress sink with bounded 30-50ms timer-flushed snapshots for bash.
+    let (progress_sink, progress_stop, progress_task) = if call.name == "bash" {
         let emit = ctx.emit.clone();
         let call_clone = call.clone();
         let mcp_clone = prepared.mcp.clone();
@@ -396,26 +433,33 @@ async fn execute_single_call(
             .unwrap_or_default()
             .to_string();
         let cwd_str = ctx.cwd.display().to_string();
-        let buffer = Arc::new(Mutex::new((
-            String::new(),
-            StreamThrottler::new(ctx.throttle_interval_ms),
-        )));
+        let interval_ms = ctx.throttle_interval_ms.max(1);
+        let state = Arc::new(Mutex::new(BashProgressState {
+            output: String::new(),
+            throttler: StreamThrottler::new(interval_ms),
+        }));
+        let state_sink = Arc::clone(&state);
+        let emit_sink = Arc::clone(&emit);
+        let call_sink = call_clone.clone();
+        let mcp_sink = mcp_clone.clone();
+        let cmd_sink = command.clone();
+        let cwd_sink = cwd_str.clone();
         let sink: ProgressSink = Arc::new(move |ev: ToolProgressEvent| {
             let ToolProgressEvent::OutputChunk { chunk, .. } = ev;
             let snapshot = {
-                let mut guard = buffer.lock().expect("bash throttle lock");
-                guard.0.push_str(&chunk);
-                let full = guard.0.clone();
-                guard.1.offer(&call_clone.call_id, full)
+                let mut guard = state_sink.lock().expect("bash throttle lock");
+                guard.push_chunk(&chunk);
+                let full = guard.output.clone();
+                guard.throttler.offer(&call_sink.call_id, full)
             };
             if let Some(output) = snapshot {
                 emit_tool_call_item(
-                    &emit,
-                    &call_clone,
-                    mcp_clone.clone(),
+                    &emit_sink,
+                    &call_sink,
+                    mcp_sink.clone(),
                     IpcToolCallDetail::Shell {
-                        command: command.clone(),
-                        cwd: Some(cwd_str.clone()),
+                        command: cmd_sink.clone(),
+                        cwd: Some(cwd_sink.clone()),
                         output: Some(output),
                         exit_code: None,
                     },
@@ -424,9 +468,64 @@ async fn execute_single_call(
                 );
             }
         });
-        Some(sink)
+
+        let stop = CancellationToken::new();
+        let stop_task = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_task.cancelled() => {
+                        let flushed = {
+                            let mut guard = state.lock().expect("bash throttle lock");
+                            guard.throttler.flush_all()
+                        };
+                        for (_, output) in flushed {
+                            emit_tool_call_item(
+                                &emit,
+                                &call_clone,
+                                mcp_clone.clone(),
+                                IpcToolCallDetail::Shell {
+                                    command: command.clone(),
+                                    cwd: Some(cwd_str.clone()),
+                                    output: Some(output),
+                                    exit_code: None,
+                                },
+                                IpcToolCallStatus::Running,
+                                None,
+                            );
+                        }
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let due = {
+                            let mut guard = state.lock().expect("bash throttle lock");
+                            guard.throttler.take_due()
+                        };
+                        for (_, output) in due {
+                            emit_tool_call_item(
+                                &emit,
+                                &call_clone,
+                                mcp_clone.clone(),
+                                IpcToolCallDetail::Shell {
+                                    command: command.clone(),
+                                    cwd: Some(cwd_str.clone()),
+                                    output: Some(output),
+                                    exit_code: None,
+                                },
+                                IpcToolCallStatus::Running,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        (Some(sink), Some(stop), Some(task))
     } else {
-        None
+        (None, None, None)
     };
 
     let (result, truncated, spill_path) = if prepared.is_mcp {
@@ -453,10 +552,20 @@ async fn execute_single_call(
         )
         .await;
         let path_str = spill.spill_path.as_ref().map(|p| p.display().to_string());
+        let detail = if spill.truncated {
+            bound_mcp_detail(
+                raw_result.detail,
+                &spill.content,
+                path_str.as_deref(),
+                ctx.spill.max_tool_output_chars,
+            )
+        } else {
+            bound_mcp_detail_if_large(raw_result.detail, ctx.spill.max_tool_output_chars)
+        };
         let final_result = ToolExecutionResult {
             output: spill.content,
             is_error: raw_result.is_error,
-            detail: raw_result.detail,
+            detail,
         };
         (final_result, spill.truncated, path_str)
     } else {
@@ -471,9 +580,17 @@ async fn execute_single_call(
         let res = ctx.builtin.execute(&call, &exec_ctx).await;
         // BuiltInToolRegistry already calls truncate_and_spill internally; avoid
         // re-spilling (which would overwrite the full log file).
-        let (is_trunc, spill_path) = detect_builtin_spill(&res.output);
+        let (is_trunc, spill_path) =
+            detect_builtin_spill(&res.output, &ctx.spill.spill_root_dir, &call.call_id);
         (res, is_trunc, spill_path)
     };
+
+    if let Some(stop) = progress_stop {
+        stop.cancel();
+    }
+    if let Some(task) = progress_task {
+        let _ = task.await;
+    }
 
     let canceled = ctx.cancel.is_cancelled() && result.is_error;
     let status = if canceled {
@@ -517,24 +634,94 @@ async fn execute_single_call(
     )
 }
 
-fn detect_builtin_spill(output: &str) -> (bool, Option<String>) {
-    const MARKER: &str = "... [output truncated:";
-    const SAVED: &str = "full output saved to ";
-    let Some(marker_pos) = output.find(MARKER) else {
+fn bound_mcp_detail(
+    detail: IpcToolCallDetail,
+    truncated_content: &str,
+    spill_path: Option<&str>,
+    _max_chars: usize,
+) -> IpcToolCallDetail {
+    match detail {
+        IpcToolCallDetail::Unknown { input, .. } => IpcToolCallDetail::Unknown {
+            input,
+            output: json!({
+                "content": truncated_content,
+                "truncated": true,
+                "spillPath": spill_path,
+            }),
+        },
+        other => other,
+    }
+}
+
+fn bound_mcp_detail_if_large(detail: IpcToolCallDetail, max_chars: usize) -> IpcToolCallDetail {
+    if max_chars == 0 {
+        return detail;
+    }
+    match detail {
+        IpcToolCallDetail::Unknown { input, output } => {
+            let serialized = output.to_string();
+            if serialized.chars().count() > max_chars {
+                let head: String = serialized.chars().take(max_chars / 2).collect();
+                let tail = tail_chars(&serialized, max_chars - max_chars / 2);
+                IpcToolCallDetail::Unknown {
+                    input,
+                    output: json!({
+                        "content": format!("{head}\n... [detail truncated] ...\n{tail}"),
+                        "truncated": true,
+                    }),
+                }
+            } else {
+                IpcToolCallDetail::Unknown { input, output }
+            }
+        }
+        other => other,
+    }
+}
+
+/// Detects the exact spill marker emitted by `rworker-tools::truncate_and_spill`
+/// and validates that the referenced spill path resides under `spill_root_dir`
+/// for `call_id`, preventing false positives when reading source files that
+/// contain the marker literal.
+pub fn detect_builtin_spill(
+    output: &str,
+    spill_root_dir: &std::path::Path,
+    call_id: &str,
+) -> (bool, Option<String>) {
+    const PREFIX: &str = "\n... [output truncated: ";
+    const MID: &str = " chars omitted; full output saved to ";
+    const SUFFIX: &str = " lines total)] ...\n";
+
+    let Some(start) = output.find(PREFIX) else {
         return (false, None);
     };
-    let tail = &output[marker_pos..];
-    let Some(saved_pos) = tail.find(SAVED) else {
-        return (true, None);
+    let rest = &output[start + PREFIX.len()..];
+    let Some(mid_pos) = rest.find(MID) else {
+        return (false, None);
     };
-    let after = &tail[saved_pos + SAVED.len()..];
-    let end = after.find(" (").unwrap_or(after.len());
-    let path = after[..end].trim();
-    if path.is_empty() {
-        (true, None)
-    } else {
-        (true, Some(path.to_string()))
+    let omitted = &rest[..mid_pos];
+    if omitted.is_empty() || !omitted.bytes().all(|b| b.is_ascii_digit()) {
+        return (false, None);
     }
+    let after_mid = &rest[mid_pos + MID.len()..];
+    let Some(suffix_pos) = after_mid.find(SUFFIX) else {
+        return (false, None);
+    };
+    let path_and_lines = &after_mid[..suffix_pos];
+    let Some((path_str, lines_str)) = path_and_lines.rsplit_once(" (") else {
+        return (false, None);
+    };
+    if lines_str.is_empty() || !lines_str.bytes().all(|b| b.is_ascii_digit()) {
+        return (false, None);
+    }
+    let path = std::path::Path::new(path_str);
+    if !path.starts_with(spill_root_dir) {
+        return (false, None);
+    }
+    let expected_name = format!("{}.log", call_id.replace(['/', '\\', '\0'], "_"));
+    if path.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str()) {
+        return (false, None);
+    }
+    (true, Some(path_str.to_string()))
 }
 
 fn emit_tool_call_item(

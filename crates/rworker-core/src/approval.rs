@@ -139,8 +139,8 @@ impl ApprovalGate {
         rx
     }
 
-    pub fn remove(&mut self, permission_id: &str) {
-        self.pending.remove(permission_id);
+    pub fn remove(&mut self, permission_id: &str) -> bool {
+        self.pending.remove(permission_id).is_some()
     }
 
     pub fn resolve(&mut self, permission_id: &str, resolution: ApprovalResolution) -> bool {

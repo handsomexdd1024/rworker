@@ -106,8 +106,8 @@ pub fn resolve_endpoint_config(
         .unwrap_or_else(|| DEFAULT_UPSTREAM_BASE_URL.to_string());
     validate_http_url(&upstream_base_url)?;
 
-    let bili_proxy_url = if let Some(raw) = non_empty(overrides.bili_proxy_url.as_deref()) {
-        parse_bili_opt(&raw)
+    let bili_proxy_url = if let Some(raw) = overrides.bili_proxy_url.as_deref() {
+        parse_bili_opt(raw)
     } else if provider_options
         .get("biliAttach")
         .and_then(Value::as_bool)
@@ -125,9 +125,9 @@ pub fn resolve_endpoint_config(
                 ));
             }
         }
-    } else if let Some(val) = env_var(session_env, "BILLION_CONTEXT_ATTACH") {
-        parse_bili_opt(&val)
-    } else if let Some(val) = proc_env_var("BILLION_CONTEXT_ATTACH") {
+    } else if let Some(val) = session_env.get("BILLION_CONTEXT_ATTACH").map(String::as_str) {
+        parse_bili_opt(val)
+    } else if let Ok(val) = std::env::var("BILLION_CONTEXT_ATTACH") {
         parse_bili_opt(&val)
     } else {
         Some(DEFAULT_BILI_PROXY_URL.to_string())
@@ -334,6 +334,16 @@ impl SessionSettings {
         overrides: &RuntimeOverrides,
         extra_defaults: &[IpcModel],
     ) -> Result<Self, RworkerError> {
+        Self::from_ipc_with_fallback(cfg, overrides, extra_defaults, None, None)
+    }
+
+    pub fn from_ipc_with_fallback(
+        cfg: &IpcSessionConfig,
+        overrides: &RuntimeOverrides,
+        extra_defaults: &[IpcModel],
+        fallback_model: Option<&str>,
+        fallback_title: Option<&str>,
+    ) -> Result<Self, RworkerError> {
         let base_models = merge_models(&default_responses_models(), extra_defaults);
         let overlay = extract_provider_models_overlay(&cfg.provider_options)?;
         let models = match overlay {
@@ -342,6 +352,7 @@ impl SessionSettings {
         };
 
         let model = non_empty(cfg.model.as_deref())
+            .or_else(|| non_empty(fallback_model))
             .or_else(|| non_empty(overrides.default_model.as_deref()))
             .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
         if is_anthropic_model_id(&model) {
@@ -361,6 +372,10 @@ impl SessionSettings {
         };
 
         let endpoint = resolve_endpoint_config(overrides, &cfg.provider_options, &cfg.env)?;
+        let title = cfg
+            .title
+            .clone()
+            .or_else(|| fallback_title.map(str::to_string));
 
         Ok(Self {
             model,
@@ -372,7 +387,7 @@ impl SessionSettings {
             provider_options: cfg.provider_options.clone(),
             env: cfg.env.clone(),
             tool_policy: cfg.tool_policy.clone(),
-            title: cfg.title.clone(),
+            title,
             persist: cfg.persist,
             endpoint,
         })

@@ -1,14 +1,16 @@
-//! SessionActor state machine, TurnLoop, streaming throttle, native steer,
-//! skill command dispatch, and warm/cold persistence helpers.
+//! SessionActor state machine, TurnLoop, timer-driven streaming throttle,
+//! native steer, skill command dispatch, and warm/cold persistence helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures::StreamExt;
-use rworker_llm::{LlmDriver, LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig, ResponsesDriver};
+use rworker_llm::{
+    LlmDriver, LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig, ResponsesDriver,
+};
 use rworker_mcp::McpManager;
 use rworker_tools::{resolve_skill_command, BuiltInToolRegistry, SkillMeta};
 use rworker_wire::{
@@ -19,7 +21,8 @@ use rworker_wire::{
 };
 use serde_json::value::RawValue;
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{ApprovalGate, ApprovalResolution};
@@ -73,9 +76,14 @@ pub struct PendingSteer {
 }
 
 /// Cumulative session metrics restored across warm reopen and cold JSONL recovery.
+///
+/// Tracks `turn_index` (number of user turns / `TurnMeta` records) separately
+/// from `llm_step_index` (number of LLM calls, used for warm-turn cache warnings
+/// `>= 2`).
 #[derive(Debug, Clone, Default)]
 pub struct SessionMetricsState {
     pub turn_index: u64,
+    pub llm_step_index: u64,
     pub last_context_tokens: u64,
     pub total_input_tokens: u64,
     pub total_cached_tokens: u64,
@@ -83,6 +91,7 @@ pub struct SessionMetricsState {
 }
 
 impl SessionMetricsState {
+    /// Restores cumulative metrics from persisted `TurnMeta` records only.
     pub fn from_metas(metas: &[TranscriptRecord]) -> Self {
         let mut st = Self::default();
         for meta in metas {
@@ -90,20 +99,62 @@ impl SessionMetricsState {
                 usage: Some(u), ..
             } = meta
             {
-                st.record_turn(u);
+                st.turn_index = st.turn_index.saturating_add(1);
+                st.record_llm_step(u);
             }
         }
         st
     }
 
-    pub fn record_turn(&mut self, usage: &NormalizedUsage) {
-        self.turn_index = self.turn_index.saturating_add(1);
+    /// Reconciles cumulative metrics accurately from both `TurnEntry::Assistant`
+    /// steps and `TurnMeta` records so multi-step tool turns match live accounting.
+    pub fn from_history_and_metas(history: &[TurnEntry], metas: &[TranscriptRecord]) -> Self {
+        let mut st = Self::default();
+        let mut saw_assistant_usage = false;
+        for entry in history {
+            if let TurnEntry::Assistant {
+                usage: Some(u), ..
+            } = entry
+            {
+                saw_assistant_usage = true;
+                st.record_llm_step(u);
+            }
+        }
+        let mut meta_turns = 0u64;
+        for meta in metas {
+            if let TranscriptRecord::TurnMeta { usage, .. } = meta {
+                meta_turns = meta_turns.saturating_add(1);
+                if !saw_assistant_usage {
+                    if let Some(u) = usage {
+                        st.record_llm_step(u);
+                    }
+                }
+            }
+        }
+        st.turn_index = meta_turns;
+        st
+    }
+
+    /// Records usage for one LLM call/step inside a turn (does not increment `turn_index`).
+    pub fn record_llm_step(&mut self, usage: &NormalizedUsage) {
+        self.llm_step_index = self.llm_step_index.saturating_add(1);
         self.last_context_tokens = usage.total_context_tokens;
         self.total_input_tokens = self.total_input_tokens.saturating_add(usage.input_tokens);
         self.total_cached_tokens = self
             .total_cached_tokens
             .saturating_add(usage.cached_input_tokens);
         self.total_output_tokens = self.total_output_tokens.saturating_add(usage.output_tokens);
+    }
+
+    /// Backward-compatible helper recording one completed single-step turn.
+    pub fn record_turn(&mut self, usage: &NormalizedUsage) {
+        self.turn_index = self.turn_index.saturating_add(1);
+        self.record_llm_step(usage);
+    }
+
+    /// Marks the completion of one logical user turn.
+    pub fn finish_turn(&mut self) {
+        self.turn_index = self.turn_index.saturating_add(1);
     }
 
     pub fn to_ipc_metrics(&self) -> Vec<IpcMetric> {
@@ -117,19 +168,49 @@ impl SessionMetricsState {
     }
 }
 
-/// Active turn synchronization state (guarded by a short std Mutex so steer/cancel/
-/// can_stop_runtime never block behind an executing LLM stream or tool).
-#[derive(Default)]
+/// Three-state turn phase guarded by a short `std::sync::Mutex` so steer,
+/// cancel, and `can_stop_runtime` never block behind LLM streams or tools.
+enum TurnPhase {
+    Idle,
+    Running {
+        turn_id: String,
+        cancel: CancellationToken,
+    },
+    Finishing {
+        turn_id: String,
+    },
+}
+
 struct TurnSyncState {
-    active_turn_id: Option<String>,
-    active_cancel: Option<CancellationToken>,
+    phase: TurnPhase,
+    queued_steers: VecDeque<PendingSteer>,
+}
+
+impl Default for TurnSyncState {
+    fn default() -> Self {
+        Self {
+            phase: TurnPhase::Idle,
+            queued_steers: VecDeque::new(),
+        }
+    }
+}
+
+impl TurnSyncState {
+    fn active_turn_id(&self) -> Option<String> {
+        match &self.phase {
+            TurnPhase::Idle => None,
+            TurnPhase::Running { turn_id, .. } | TurnPhase::Finishing { turn_id } => {
+                Some(turn_id.clone())
+            }
+        }
+    }
 }
 
 /// State persisted in the in-memory warm cache across `session.close` / `session.open`.
 pub struct WarmSessionState {
     pub session_id: String,
     pub persistence_session_id: String,
-    pub transcript_path: PathBuf,
+    pub transcript_path: Option<PathBuf>,
     pub cwd: PathBuf,
     pub frozen_system_prompt: String,
     pub frozen_tools_raw: Box<RawValue>,
@@ -154,11 +235,11 @@ struct SessionCoreState {
     metrics: SessionMetricsState,
     settings: SessionSettings,
     builtin: Arc<BuiltInToolRegistry>,
-    mcp: Arc<McpManager>,
+    mcp: Option<Arc<McpManager>>,
     circuit_breaker: CircuitBreaker,
     writer: TranscriptWriterHandle,
     persistence_session_id: String,
-    transcript_path: PathBuf,
+    transcript_path: Option<PathBuf>,
     emit_metrics: bool,
 }
 
@@ -172,10 +253,9 @@ pub struct SessionHandle {
     emit: EventEmitter,
     core: Arc<AsyncMutex<SessionCoreState>>,
     turn_sync: Arc<Mutex<TurnSyncState>>,
+    phase_notify: Arc<Notify>,
+    active_turn_task: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
     approval_gate: Arc<Mutex<ApprovalGate>>,
-    steer_tx: mpsc::UnboundedSender<PendingSteer>,
-    steer_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<PendingSteer>>>,
-    steer_pending: Arc<AtomicUsize>,
     active_bg_count: Arc<AtomicUsize>,
     turn_counter: AtomicU64,
 }
@@ -192,7 +272,6 @@ impl SessionHandle {
         emit: EventEmitter,
         emit_metrics: bool,
     ) -> Self {
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         let session_id = state.session_id.clone();
         let turn_counter = AtomicU64::new(state.metrics.turn_index);
         let core = SessionCoreState {
@@ -205,7 +284,7 @@ impl SessionHandle {
             metrics: state.metrics,
             settings: state.settings,
             builtin: state.builtin,
-            mcp: state.mcp,
+            mcp: Some(state.mcp),
             circuit_breaker: state.circuit_breaker,
             writer,
             persistence_session_id: state.persistence_session_id,
@@ -221,10 +300,9 @@ impl SessionHandle {
             emit,
             core: Arc::new(AsyncMutex::new(core)),
             turn_sync: Arc::new(Mutex::new(TurnSyncState::default())),
+            phase_notify: Arc::new(Notify::new()),
+            active_turn_task: Arc::new(AsyncMutex::new(None)),
             approval_gate: Arc::new(Mutex::new(ApprovalGate::new())),
-            steer_tx,
-            steer_rx: Arc::new(AsyncMutex::new(steer_rx)),
-            steer_pending: Arc::new(AtomicUsize::new(0)),
             active_bg_count: Arc::new(AtomicUsize::new(0)),
             turn_counter,
         }
@@ -236,38 +314,51 @@ impl SessionHandle {
         self.active_bg_count.clone()
     }
 
-    /// Returns `true` only when no turn, pending approval, queued steer, or
-    /// active background process is in flight.
+    /// Returns `true` only when the turn phase is `Idle` (neither `Running` nor
+    /// `Finishing`), no approvals are pending, no steers are queued, and no
+    /// background process is active.
     pub fn can_stop_runtime(&self) -> bool {
-        let turn_active = self
-            .turn_sync
-            .lock()
-            .expect("turn sync lock")
-            .active_turn_id
-            .is_some();
+        let (is_idle, steers_empty) = {
+            let sync = self.turn_sync.lock().expect("turn sync lock");
+            (
+                matches!(sync.phase, TurnPhase::Idle),
+                sync.queued_steers.is_empty(),
+            )
+        };
         let approvals_pending = !self
             .approval_gate
             .lock()
             .expect("approval gate lock")
             .is_empty();
-        let steers_pending = self.steer_pending.load(Ordering::SeqCst) > 0;
         let bg_active = self.active_bg_count.load(Ordering::SeqCst) > 0;
-        !turn_active && !approvals_pending && !steers_pending && !bg_active
+        is_idle && steers_empty && !approvals_pending && !bg_active
     }
 
-    /// Returns the session's current `IpcPersistence` descriptor.
-    pub async fn persistence(&self) -> IpcPersistence {
+    /// Returns the session's current `IpcPersistence` descriptor (`None` when `persist == false`).
+    pub async fn persistence(&self) -> Option<IpcPersistence> {
         let st = self.core.lock().await;
-        IpcPersistence {
+        if !st.settings.persist {
+            return None;
+        }
+        Some(IpcPersistence {
             version: 1,
             data: IpcPersistenceData {
                 session_id: st.persistence_session_id.clone(),
-                transcript_path: Some(st.transcript_path.display().to_string()),
+                transcript_path: st
+                    .transcript_path
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
             },
-        }
+        })
     }
 
-    /// Hot-updates HTTP MCP headers and mutable settings on a warm reopen without
+    /// Returns the stable `persistence_session_id` for this session.
+    pub async fn persistence_session_id(&self) -> String {
+        self.core.lock().await.persistence_session_id.clone()
+    }
+
+    /// Validates all HTTP MCP server header maps before mutating any live client,
+    /// then hot-updates headers and mutable settings on a warm reopen without
     /// touching `frozen_system_prompt`, `frozen_tools_raw`, or `history`.
     pub async fn warm_reopen_update(
         &self,
@@ -276,40 +367,64 @@ impl SessionHandle {
         emit_metrics: bool,
     ) -> Result<(), RworkerError> {
         let mut st = self.core.lock().await;
+        let mcp = st
+            .mcp
+            .as_ref()
+            .ok_or_else(|| RworkerError::Runtime("session MCP pool already closed".to_string()))?;
+
+        // Phase 1: validate every HTTP server's header map before mutating anything.
+        let mut validated: Vec<(&str, &BTreeMap<String, String>)> = Vec::new();
         for (server_name, cfg) in mcp_servers {
             if let rworker_wire::IpcMcpServerConfig::Http { headers, .. } = cfg {
-                if st.mcp.http_header_names(server_name).is_some() {
-                    st.mcp
-                        .update_http_headers(server_name, headers)
-                        .map_err(|err| {
-                            RworkerError::Config(format!(
-                                "failed to hot-update MCP HTTP headers for '{server_name}': {}",
-                                err.message
-                            ))
-                        })?;
+                if mcp.http_header_names(server_name).is_some() {
+                    rworker_mcp::parse_header_map(headers).map_err(|err| {
+                        RworkerError::Config(format!(
+                            "invalid MCP HTTP headers for '{server_name}': {}",
+                            err.message
+                        ))
+                    })?;
+                    validated.push((server_name.as_str(), headers));
                 }
             }
+        }
+
+        // Phase 2: apply validated headers atomically per server.
+        for (server_name, headers) in validated {
+            mcp.update_http_headers(server_name, headers)
+                .map_err(|err| {
+                    RworkerError::Config(format!(
+                        "failed to hot-update MCP HTTP headers for '{server_name}': {}",
+                        err.message
+                    ))
+                })?;
         }
         st.settings = new_settings;
         st.emit_metrics = emit_metrics;
         Ok(())
     }
 
-    /// Emits `session.config`, `session.commands`, optional history replay, and `session.ready`.
+    /// Emits `session.opened`, `session.config`, `session.commands`, optional history replay, and `session.ready`.
     pub async fn emit_open_sequence(
         &self,
         request_id: &str,
         capabilities: &[String],
         replay: bool,
     ) {
-        let (persistence, title, cwd, config_state, commands, history_snapshot, metas_snapshot) = {
+        let (persistence, title, cwd, config_state, commands, history_snapshot, metas_snapshot, emit_metrics) = {
             let st = self.core.lock().await;
-            let persistence = IpcPersistence {
-                version: 1,
-                data: IpcPersistenceData {
-                    session_id: st.persistence_session_id.clone(),
-                    transcript_path: Some(st.transcript_path.display().to_string()),
-                },
+            let persistence = if st.settings.persist {
+                Some(IpcPersistence {
+                    version: 1,
+                    data: IpcPersistenceData {
+                        session_id: st.persistence_session_id.clone(),
+                        transcript_path: st
+                            .transcript_path
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
+                    },
+                })
+            } else {
+                None
             };
             let cmds = rworker_tools::skill_commands(&st.skills);
             let (hist, metas) = if replay {
@@ -325,14 +440,20 @@ impl SessionHandle {
                 cmds,
                 hist,
                 metas,
+                st.emit_metrics,
             )
         };
+        let active_turn_id = self
+            .turn_sync
+            .lock()
+            .expect("turn sync lock")
+            .active_turn_id();
 
         (self.emit)(SessionEventPayload::SessionOpened {
             request_id: Some(request_id.to_string()),
             capabilities: capabilities.to_vec(),
             restoration: "core".to_string(),
-            persistence: Some(persistence),
+            persistence,
             title,
             description: None,
             cwd,
@@ -343,7 +464,13 @@ impl SessionHandle {
         (self.emit)(SessionEventPayload::SessionCommands { commands });
 
         if replay {
-            replay_history(&self.emit, &history_snapshot, &metas_snapshot);
+            replay_history(
+                &self.emit,
+                &history_snapshot,
+                &metas_snapshot,
+                active_turn_id.as_deref(),
+                emit_metrics,
+            );
         }
 
         (self.emit)(SessionEventPayload::SessionReady {
@@ -376,18 +503,6 @@ impl SessionHandle {
         input: IpcPromptInput,
         clear_pending_permissions: bool,
     ) {
-        if clear_pending_permissions {
-            let cleared = {
-                let mut gate = self.approval_gate.lock().expect("approval gate lock");
-                gate.clear_pending("Cleared by new prompt")
-            };
-            for perm_id in cleared {
-                (self.emit)(SessionEventPayload::ApprovalResolved {
-                    permission_id: perm_id,
-                });
-            }
-        }
-
         let (content, display_text) = match input {
             IpcPromptInput::Message { content } => {
                 let parts = ipc_blocks_to_user_parts(&content);
@@ -411,7 +526,10 @@ impl SessionHandle {
                             client_message_id,
                             result: IpcPromptResult::Failed {
                                 error: IpcError {
-                                    message: format!("Unknown command '/{}'", name.trim_start_matches('/')),
+                                    message: format!(
+                                        "Unknown command '/{}'",
+                                        name.trim_start_matches('/')
+                                    ),
                                     code: Some("unknown_command".to_string()),
                                     diagnostic: None,
                                 },
@@ -423,11 +541,13 @@ impl SessionHandle {
             }
         };
 
+        // Check Idle and transition to Running BEFORE clearing any leftover pending permissions
+        // so an overlapping prompt never denies a live turn's permission request.
         let turn_id = self.next_turn_id();
         let cancel = CancellationToken::new();
         {
             let mut sync = self.turn_sync.lock().expect("turn sync lock");
-            if sync.active_turn_id.is_some() {
+            if !matches!(sync.phase, TurnPhase::Idle) {
                 drop(sync);
                 (self.emit)(SessionEventPayload::PromptResult {
                     client_message_id,
@@ -442,8 +562,22 @@ impl SessionHandle {
                 });
                 return;
             }
-            sync.active_turn_id = Some(turn_id.clone());
-            sync.active_cancel = Some(cancel.clone());
+            sync.phase = TurnPhase::Running {
+                turn_id: turn_id.clone(),
+                cancel: cancel.clone(),
+            };
+        }
+
+        if clear_pending_permissions {
+            let cleared = {
+                let mut gate = self.approval_gate.lock().expect("approval gate lock");
+                gate.clear_pending("Cleared by new prompt")
+            };
+            for perm_id in cleared {
+                (self.emit)(SessionEventPayload::ApprovalResolved {
+                    permission_id: perm_id,
+                });
+            }
         }
 
         let user_entry_id = format!("usr_{}", uuid::Uuid::new_v4());
@@ -489,9 +623,10 @@ impl SessionHandle {
         });
 
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             this.run_turn_loop(turn_id, cancel).await;
         });
+        *self.active_turn_task.lock().await = Some(handle);
     }
 
     /// Handles `session.steer`. Never cancels or interrupts in-flight tools.
@@ -503,36 +638,47 @@ impl SessionHandle {
         let content = ipc_blocks_to_user_parts(&blocks);
         let text = user_parts_to_display_text(&content);
 
-        let active_turn_id = {
-            let sync = self.turn_sync.lock().expect("turn sync lock");
-            if let Some(tid) = sync.active_turn_id.clone() {
-                self.steer_pending.fetch_add(1, Ordering::SeqCst);
-                let _ = self.steer_tx.send(PendingSteer {
-                    client_message_id: client_message_id.clone(),
-                    content: content.clone(),
-                    text: text.clone(),
-                });
-                Some(tid)
-            } else {
-                None
+        loop {
+            let outcome = {
+                let mut sync = self.turn_sync.lock().expect("turn sync lock");
+                match &sync.phase {
+                    TurnPhase::Running { turn_id, .. } => {
+                        let tid = turn_id.clone();
+                        sync.queued_steers.push_back(PendingSteer {
+                            client_message_id: client_message_id.clone(),
+                            content: content.clone(),
+                            text: text.clone(),
+                        });
+                        Ok(Some(tid))
+                    }
+                    TurnPhase::Idle => Ok(None),
+                    TurnPhase::Finishing { .. } => Err(self.phase_notify.notified()),
+                }
+            };
+            match outcome {
+                Ok(Some(turn_id)) => {
+                    (self.emit)(SessionEventPayload::PromptResult {
+                        client_message_id,
+                        result: IpcPromptResult::Steer { turn_id },
+                    });
+                    return;
+                }
+                Ok(None) => {
+                    // No active turn: start a normal turn so no steer message is lost.
+                    self.submit_prompt(
+                        client_message_id,
+                        IpcPromptInput::Message { content: blocks },
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                Err(notified) => {
+                    // Wait for Finishing -> Idle transition before starting the next turn.
+                    notified.await;
+                }
             }
-        };
-
-        if let Some(turn_id) = active_turn_id {
-            (self.emit)(SessionEventPayload::PromptResult {
-                client_message_id,
-                result: IpcPromptResult::Steer { turn_id },
-            });
-            return;
         }
-
-        // No active turn: fall back to starting a normal turn so no steer message is lost.
-        self.submit_prompt(
-            client_message_id,
-            IpcPromptInput::Message { content: blocks },
-            false,
-        )
-        .await;
     }
 
     /// Resolves a pending permission prompt and emits `approval.resolved`.
@@ -564,11 +710,14 @@ impl SessionHandle {
         resolved
     }
 
-    /// Cancels the active turn (if any) and clears pending approvals.
+    /// Cancels the active turn (if any) and clears pending approvals once.
     pub fn cancel_active_turn(&self) {
         let cancel = {
             let sync = self.turn_sync.lock().expect("turn sync lock");
-            sync.active_cancel.clone()
+            match &sync.phase {
+                TurnPhase::Running { cancel, .. } => Some(cancel.clone()),
+                TurnPhase::Idle | TurnPhase::Finishing { .. } => None,
+            }
         };
         if let Some(token) = cancel {
             token.cancel();
@@ -584,11 +733,28 @@ impl SessionHandle {
         }
     }
 
-    /// Flushes JSONL, cancels any active turn, and extracts warm session state for caching.
+    /// Cancels any active turn, **awaits** the turn task to full completion so
+    /// `ToolBatchResult`, `TurnMeta`, and terminal `TurnState` are committed and
+    /// emitted before closing the writer, propagates writer shutdown errors, and
+    /// releases the session's `Arc<McpManager>` reference into `WarmSessionState`.
     pub async fn close_and_extract(self: &Arc<Self>) -> Result<WarmSessionState, RworkerError> {
         self.cancel_active_turn();
-        let st = self.core.lock().await;
-        let _ = st.writer.shutdown().await;
+        let pending_task = self.active_turn_task.lock().await.take();
+        if let Some(handle) = pending_task {
+            let _ = handle.await;
+        }
+        // Clear any stray steers if the session was closed while idle/canceled.
+        {
+            let mut sync = self.turn_sync.lock().expect("turn sync lock");
+            sync.queued_steers.clear();
+        }
+        let mut st = self.core.lock().await;
+        let writer_res = st.writer.shutdown().await;
+        let mcp = st
+            .mcp
+            .take()
+            .ok_or_else(|| RworkerError::Runtime("session MCP pool already extracted".to_string()))?;
+        writer_res?;
         Ok(WarmSessionState {
             session_id: self.session_id.clone(),
             persistence_session_id: st.persistence_session_id.clone(),
@@ -602,7 +768,7 @@ impl SessionHandle {
             metrics: st.metrics.clone(),
             settings: st.settings.clone(),
             builtin: st.builtin.clone(),
-            mcp: st.mcp.clone(),
+            mcp,
             circuit_breaker: st.circuit_breaker.clone(),
         })
     }
@@ -613,14 +779,10 @@ impl SessionHandle {
     }
 
     async fn drain_steers_into_history(&self) -> Vec<PendingSteer> {
-        let mut drained = Vec::new();
-        {
-            let mut rx = self.steer_rx.lock().await;
-            while let Ok(steer) = rx.try_recv() {
-                self.steer_pending.fetch_sub(1, Ordering::SeqCst);
-                drained.push(steer);
-            }
-        }
+        let drained: Vec<PendingSteer> = {
+            let mut sync = self.turn_sync.lock().expect("turn sync lock");
+            sync.queued_steers.drain(..).collect()
+        };
         if drained.is_empty() {
             return drained;
         }
@@ -654,6 +816,13 @@ impl SessionHandle {
         drained
     }
 
+    fn clear_queued_steers(&self) -> usize {
+        let mut sync = self.turn_sync.lock().expect("turn sync lock");
+        let n = sync.queued_steers.len();
+        sync.queued_steers.clear();
+        n
+    }
+
     async fn run_turn_loop(self: Arc<Self>, turn_id: String, cancel: CancellationToken) {
         let started_at = Instant::now();
         let throttle_ms = self.overrides.throttle_interval_ms.unwrap_or(40);
@@ -670,9 +839,15 @@ impl SessionHandle {
 
             let (req, driver, cwd, env, mode, tool_policy, builtin, mcp, spill, emit_metrics, ctx_max) = {
                 let st = self.core.lock().await;
+                let Some(mcp) = st.mcp.clone() else {
+                    was_canceled = true;
+                    break;
+                };
                 last_model = st.settings.model.clone();
                 let req = LlmRequest {
-                    session_id: self.session_id.clone(),
+                    // Use persistence_session_id so <!-- session_id -->, x-session-id,
+                    // and prompt_cache_key stay identical across warm/cold reopens.
+                    session_id: st.persistence_session_id.clone(),
                     model: st.settings.model.clone(),
                     instructions: st.frozen_system_prompt.clone(),
                     history: st.history.clone(),
@@ -700,26 +875,33 @@ impl SessionHandle {
                     st.settings.mode.clone(),
                     st.settings.tool_policy.clone(),
                     st.builtin.clone(),
-                    st.mcp.clone(),
+                    mcp,
                     spill,
                     st.emit_metrics,
                     st.settings.context_window_max_tokens(),
                 )
             };
 
-            let mut stream = match driver.stream_response(req, cancel.clone()).await {
-                Ok(s) => s,
-                Err(LlmError::Canceled) => {
+            let mut stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
                     was_canceled = true;
                     break;
                 }
-                Err(err) => {
-                    final_error = Some(IpcError {
-                        message: err.to_string(),
-                        code: Some("llm_error".to_string()),
-                        diagnostic: None,
-                    });
-                    break;
+                res = driver.stream_response(req, cancel.clone()) => match res {
+                    Ok(s) => s,
+                    Err(LlmError::Canceled) => {
+                        was_canceled = true;
+                        break;
+                    }
+                    Err(err) => {
+                        final_error = Some(IpcError {
+                            message: err.to_string(),
+                            code: Some("llm_error".to_string()),
+                            diagnostic: None,
+                        });
+                        break;
+                    }
                 }
             };
 
@@ -730,7 +912,33 @@ impl SessionHandle {
             let mut usage_this_step: Option<NormalizedUsage> = None;
             let mut stream_err: Option<LlmError> = None;
 
-            while let Some(ev) = stream.next().await {
+            loop {
+                let next_deadline = throttler.next_deadline().map(tokio::time::Instant::from_std);
+                let maybe_ev = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        stream_err = Some(LlmError::Canceled);
+                        break;
+                    }
+                    _ = async {
+                        if let Some(deadline) = next_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if next_deadline.is_some() => {
+                        for (id, text) in throttler.take_due() {
+                            emit_buffered_snapshot(&self.emit, &text_buffers, &reasoning_buffers, id, text);
+                        }
+                        continue;
+                    }
+                    ev = stream.next() => ev,
+                };
+
+                let Some(ev) = maybe_ev else {
+                    break;
+                };
+
                 match ev {
                     Ok(LlmStreamEvent::ResponseCreated { .. }) => {}
                     Ok(LlmStreamEvent::TextDelta { item_id, delta }) => {
@@ -760,8 +968,13 @@ impl SessionHandle {
                             });
                         }
                     }
-                    Ok(LlmStreamEvent::FunctionCallAdded { .. })
-                    | Ok(LlmStreamEvent::FunctionCallArgsDelta { .. }) => {}
+                    Ok(LlmStreamEvent::FunctionCallAdded { .. }) => {
+                        // Flush any pending text/reasoning snapshots before transitioning to tool calls.
+                        for (id, text) in throttler.flush_all() {
+                            emit_buffered_snapshot(&self.emit, &text_buffers, &reasoning_buffers, id, text);
+                        }
+                    }
+                    Ok(LlmStreamEvent::FunctionCallArgsDelta { .. }) => {}
                     Ok(LlmStreamEvent::ItemDone(item)) => {
                         match &item {
                             AssistantItem::Message { id, text, .. } => {
@@ -817,24 +1030,7 @@ impl SessionHandle {
 
             // Flush any buffered streaming snapshots at stream boundary.
             for (id, text) in throttler.flush_all() {
-                if text_buffers.contains_key(&id) {
-                    (self.emit)(SessionEventPayload::TimelineItem {
-                        item: IpcTimelineItem::AssistantMessage {
-                            id: id.clone(),
-                            revert_token: None,
-                            text,
-                            message_id: Some(id),
-                        },
-                    });
-                } else if reasoning_buffers.contains_key(&id) {
-                    (self.emit)(SessionEventPayload::TimelineItem {
-                        item: IpcTimelineItem::Reasoning {
-                            id,
-                            revert_token: None,
-                            text,
-                        },
-                    });
-                }
+                emit_buffered_snapshot(&self.emit, &text_buffers, &reasoning_buffers, id, text);
             }
 
             if let Some(err) = stream_err {
@@ -857,7 +1053,7 @@ impl SessionHandle {
                     usage: u.clone(),
                 });
                 let mut st = self.core.lock().await;
-                st.metrics.record_turn(u);
+                st.metrics.record_llm_step(u);
                 if emit_metrics {
                     let sm = st.metrics.to_ipc_metrics();
                     drop(st);
@@ -953,44 +1149,76 @@ impl SessionHandle {
                 continue;
             }
 
-            // No tool calls: check if any steer arrived before exiting the turn loop.
-            let steers = self.drain_steers_into_history().await;
-            if !steers.is_empty() && !cancel.is_cancelled() {
-                continue;
+            // No tool calls: check cancel before draining late steers, and atomically
+            // transition Running -> Finishing when the queue is empty.
+            if cancel.is_cancelled() {
+                was_canceled = true;
+                break;
             }
 
-            // Atomically check for last-instant steers and clear active turn state.
-            let has_late_steer = {
+            let pending_steers = {
                 let mut sync = self.turn_sync.lock().expect("turn sync lock");
-                if self.steer_pending.load(Ordering::SeqCst) > 0 {
-                    true
+                if !sync.queued_steers.is_empty() {
+                    sync.queued_steers.drain(..).collect::<Vec<_>>()
                 } else {
-                    sync.active_turn_id = None;
-                    sync.active_cancel = None;
-                    false
+                    sync.phase = TurnPhase::Finishing {
+                        turn_id: turn_id.clone(),
+                    };
+                    Vec::new()
                 }
             };
-            if has_late_steer {
-                let _ = self.drain_steers_into_history().await;
+            if !pending_steers.is_empty() {
+                let mut st = self.core.lock().await;
+                for steer in &pending_steers {
+                    let entry_id = format!("usr_{}", uuid::Uuid::new_v4());
+                    let entry = TurnEntry::User {
+                        id: entry_id.clone(),
+                        client_message_id: Some(steer.client_message_id.clone()),
+                        content: steer.content.clone(),
+                        is_steer: true,
+                        timestamp_ms: now_millis(),
+                    };
+                    st.history.push(entry.clone());
+                    let _ = st.writer.append(&TranscriptRecord::TurnEntry { entry });
+                    (self.emit)(SessionEventPayload::TimelineItem {
+                        item: IpcTimelineItem::UserMessage {
+                            id: entry_id.clone(),
+                            revert_token: None,
+                            text: steer.text.clone(),
+                            message_id: Some(entry_id),
+                            client_message_id: Some(steer.client_message_id.clone()),
+                        },
+                    });
+                }
                 continue;
             }
             break;
         }
 
-        // Ensure active turn state is cleared on error / cancel paths as well.
+        // Transition Running -> Finishing and discard unconsumed queued steers on
+        // error/cancel exit paths so can_stop_runtime never wedges false and stale
+        // steers never leak into the next turn.
         {
             let mut sync = self.turn_sync.lock().expect("turn sync lock");
-            if sync.active_turn_id.as_deref() == Some(turn_id.as_str()) {
-                sync.active_turn_id = None;
-                sync.active_cancel = None;
+            if was_canceled || final_error.is_some() {
+                sync.queued_steers.clear();
             }
+            if matches!(&sync.phase, TurnPhase::Running { turn_id: tid, .. } if tid == &turn_id) {
+                sync.phase = TurnPhase::Finishing {
+                    turn_id: turn_id.clone(),
+                };
+            }
+        }
+        if was_canceled || final_error.is_some() {
+            let _ = self.clear_queued_steers();
         }
 
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
         let (turn_metrics, emit_metrics_flag) = {
             let mut st = self.core.lock().await;
+            st.metrics.finish_turn();
             let metrics = last_usage.as_ref().map(|u| {
-                format_turn_metrics(&last_model, elapsed_ms, u, st.metrics.turn_index)
+                format_turn_metrics(&last_model, elapsed_ms, u, st.metrics.llm_step_index)
             });
             let meta = TranscriptRecord::TurnMeta {
                 turn_id: turn_id.clone(),
@@ -1002,12 +1230,18 @@ impl SessionHandle {
             st.metas.push(meta.clone());
             let _ = st.writer.append(&meta);
             let _ = st.writer.flush().await;
-            (metrics, st.emit_metrics)
+            let sm = st.metrics.to_ipc_metrics();
+            let emit_m = st.emit_metrics;
+            drop(st);
+            if emit_m {
+                (self.emit)(SessionEventPayload::Metrics { metrics: sm });
+            }
+            (metrics, emit_m)
         };
 
         if let Some(err) = final_error {
             (self.emit)(SessionEventPayload::TurnState {
-                turn_id,
+                turn_id: turn_id.clone(),
                 state: "failed".to_string(),
                 error: Some(err),
                 elapsed_ms: Some(elapsed_ms),
@@ -1019,7 +1253,7 @@ impl SessionHandle {
             });
         } else if was_canceled {
             (self.emit)(SessionEventPayload::TurnState {
-                turn_id,
+                turn_id: turn_id.clone(),
                 state: "canceled".to_string(),
                 error: None,
                 elapsed_ms: Some(elapsed_ms),
@@ -1031,7 +1265,7 @@ impl SessionHandle {
             });
         } else {
             (self.emit)(SessionEventPayload::TurnState {
-                turn_id,
+                turn_id: turn_id.clone(),
                 state: "completed".to_string(),
                 error: None,
                 elapsed_ms: Some(elapsed_ms),
@@ -1042,6 +1276,43 @@ impl SessionHandle {
                 },
             });
         }
+
+        // Only transition Finishing -> Idle AFTER TurnMeta is flushed and terminal
+        // TurnState is emitted.
+        {
+            let mut sync = self.turn_sync.lock().expect("turn sync lock");
+            if matches!(&sync.phase, TurnPhase::Finishing { turn_id: tid } if tid == &turn_id) {
+                sync.phase = TurnPhase::Idle;
+            }
+        }
+        self.phase_notify.notify_waiters();
+    }
+}
+
+fn emit_buffered_snapshot(
+    emit: &EventEmitter,
+    text_buffers: &BTreeMap<String, String>,
+    reasoning_buffers: &BTreeMap<String, String>,
+    id: String,
+    text: String,
+) {
+    if text_buffers.contains_key(&id) {
+        emit(SessionEventPayload::TimelineItem {
+            item: IpcTimelineItem::AssistantMessage {
+                id: id.clone(),
+                revert_token: None,
+                text,
+                message_id: Some(id),
+            },
+        });
+    } else if reasoning_buffers.contains_key(&id) {
+        emit(SessionEventPayload::TimelineItem {
+            item: IpcTimelineItem::Reasoning {
+                id,
+                revert_token: None,
+                text,
+            },
+        });
     }
 }
 
@@ -1070,7 +1341,17 @@ fn user_parts_to_display_text(parts: &[UserContentPart]) -> String {
 }
 
 /// Replays persisted conversation history and completed turn metadata as IPC events.
-fn replay_history(emit: &EventEmitter, history: &[TurnEntry], metas: &[TranscriptRecord]) {
+///
+/// Skips emitting `TurnState("completed")` for `active_turn_id` when replaying a
+/// live session with an in-flight turn, and gates `TurnState.metrics` on
+/// `emit_metrics`.
+fn replay_history(
+    emit: &EventEmitter,
+    history: &[TurnEntry],
+    metas: &[TranscriptRecord],
+    active_turn_id: Option<&str>,
+    emit_metrics: bool,
+) {
     let mut tool_calls_by_id: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut meta_by_turn: BTreeMap<String, (u64, Vec<IpcMetric>)> = BTreeMap::new();
     for m in metas {
@@ -1192,8 +1473,18 @@ fn replay_history(emit: &EventEmitter, history: &[TurnEntry], metas: &[Transcrip
     }
 
     for turn_id in replayed_turns {
+        if active_turn_id == Some(turn_id.as_str()) {
+            continue;
+        }
         let (elapsed_ms, metrics) = match meta_by_turn.get(&turn_id) {
-            Some((ms, m)) => (Some(*ms), if m.is_empty() { None } else { Some(m.clone()) }),
+            Some((ms, m)) => (
+                Some(*ms),
+                if emit_metrics && !m.is_empty() {
+                    Some(m.clone())
+                } else {
+                    None
+                },
+            ),
             None => (None, None),
         };
         emit(SessionEventPayload::TurnState {

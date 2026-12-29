@@ -7,7 +7,7 @@ use rworker_wire::{
     IpcPersistenceData, IpcSessionSummary, RworkerError, SessionHeader, ToolCallOutput,
     TranscriptRecord, TurnEntry,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::metrics::{format_timestamp_iso8601, now_millis};
@@ -19,28 +19,41 @@ enum WriterCommand {
     Shutdown { done: oneshot::Sender<Result<(), RworkerError>> },
 }
 
-/// Non-blocking handle to an independent append-only JSONL writer task.
+/// Non-blocking handle to an independent append-only JSONL writer task
+/// (or a no-op writer when `persist == false`).
 #[derive(Debug, Clone)]
 pub struct TranscriptWriterHandle {
-    tx: mpsc::UnboundedSender<WriterCommand>,
-    path: PathBuf,
+    tx: Option<mpsc::UnboundedSender<WriterCommand>>,
+    path: Option<PathBuf>,
 }
 
 impl TranscriptWriterHandle {
+    /// Creates a no-op writer handle for non-persistent sessions (`persist == false`).
+    pub fn noop() -> Self {
+        Self {
+            tx: None,
+            path: None,
+        }
+    }
+
     /// Queues a `TranscriptRecord` for asynchronous append without blocking the caller.
     pub fn append(&self, record: &TranscriptRecord) -> Result<(), RworkerError> {
+        let Some(ref tx) = self.tx else {
+            return Ok(());
+        };
         let mut line = serde_json::to_string(record).map_err(rworker_wire::WireError::from)?;
         line.push('\n');
-        self.tx
-            .send(WriterCommand::Append { line })
+        tx.send(WriterCommand::Append { line })
             .map_err(|_| RworkerError::Runtime("transcript writer task stopped".to_string()))
     }
 
     /// Flushes all previously queued records to disk.
     pub async fn flush(&self) -> Result<(), RworkerError> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriterCommand::Flush { done: tx })
+        let Some(ref tx) = self.tx else {
+            return Ok(());
+        };
+        let (done_tx, rx) = oneshot::channel();
+        tx.send(WriterCommand::Flush { done: done_tx })
             .map_err(|_| RworkerError::Runtime("transcript writer task stopped".to_string()))?;
         rx.await
             .map_err(|_| RworkerError::Runtime("transcript writer dropped flush ack".to_string()))?
@@ -48,15 +61,18 @@ impl TranscriptWriterHandle {
 
     /// Flushes queued records and shuts down the background writer task cleanly.
     pub async fn shutdown(&self) -> Result<(), RworkerError> {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(WriterCommand::Shutdown { done: tx }).is_err() {
+        let Some(ref tx) = self.tx else {
+            return Ok(());
+        };
+        let (done_tx, rx) = oneshot::channel();
+        if tx.send(WriterCommand::Shutdown { done: done_tx }).is_err() {
             return Ok(());
         }
         rx.await.unwrap_or(Ok(()))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 }
 
@@ -117,7 +133,10 @@ pub async fn spawn_transcript_writer(path: PathBuf) -> Result<TranscriptWriterHa
         let _ = file.flush().await;
     });
 
-    Ok(TranscriptWriterHandle { tx, path })
+    Ok(TranscriptWriterHandle {
+        tx: Some(tx),
+        path: Some(path),
+    })
 }
 
 /// Resolves and confines the JSONL transcript path for a session inside `transcripts_dir`.
@@ -153,48 +172,81 @@ pub struct RecoveredTranscript {
     pub healed_unclosed_batch: bool,
 }
 
-/// Reads `path` (confined inside `transcripts_dir`), drops any partial/truncated
-/// trailing JSONL line, and heals an unclosed trailing `Assistant.tool_calls` entry
-/// with a synthetic `TurnEntry::ToolBatchResult` containing `is_error: true` and
+/// Reads `path` (confined inside `transcripts_dir`) as raw bytes, drops any
+/// truncated/corrupt/invalid-UTF-8 trailing JSONL line (and physically truncates
+/// the file on disk to the last valid record boundary with a clean trailing `\n`),
+/// and heals an unclosed trailing `Assistant.tool_calls` entry with a synthetic
+/// `TurnEntry::ToolBatchResult` containing `is_error: true` and
 /// `"Interrupted by process termination"`.
 pub async fn load_and_recover_transcript(
     path: &Path,
     transcripts_dir: &Path,
 ) -> Result<RecoveredTranscript, RworkerError> {
     let confined = confine_transcript_path(path, transcripts_dir)?;
-    let content = tokio::fs::read_to_string(&confined).await?;
+    let bytes = tokio::fs::read(&confined).await?;
 
     let mut header: Option<SessionHeader> = None;
     let mut entries: Vec<TurnEntry> = Vec::new();
     let mut metas: Vec<TranscriptRecord> = Vec::new();
 
-    let non_empty_lines: Vec<(usize, &str)> = content
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .collect();
-    let total = non_empty_lines.len();
+    // Collect (line_no, start_byte, end_byte_excl_lf, has_lf) for every non-blank line.
+    let mut lines: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut line_no = 0usize;
+    while cursor < bytes.len() {
+        line_no += 1;
+        let rel_nl = bytes[cursor..].iter().position(|&b| b == b'\n');
+        let (end_excl_lf, has_lf, next_cursor) = match rel_nl {
+            Some(pos) => (cursor + pos, true, cursor + pos + 1),
+            None => (bytes.len(), false, bytes.len()),
+        };
+        let mut trimmed_end = end_excl_lf;
+        if trimmed_end > cursor && bytes[trimmed_end - 1] == b'\r' {
+            trimmed_end -= 1;
+        }
+        let slice = &bytes[cursor..trimmed_end];
+        if slice.iter().any(|b| !b.is_ascii_whitespace()) {
+            lines.push((line_no, cursor, end_excl_lf, has_lf));
+        }
+        cursor = next_cursor;
+    }
 
-    for (idx, (line_no, line)) in non_empty_lines.iter().enumerate() {
-        let record: TranscriptRecord = match serde_json::from_str(line) {
+    let total = lines.len();
+    let mut valid_end_offset = 0usize;
+    let mut last_valid_had_lf = true;
+    let mut needs_truncate = false;
+
+    for (idx, &(ln, start, end_excl_lf, has_lf)) in lines.iter().enumerate() {
+        let mut slice_end = end_excl_lf;
+        if slice_end > start && bytes[slice_end - 1] == b'\r' {
+            slice_end -= 1;
+        }
+        let raw_line = &bytes[start..slice_end];
+        let parsed: Result<TranscriptRecord, String> = match std::str::from_utf8(raw_line) {
+            Ok(text) => serde_json::from_str::<TranscriptRecord>(text).map_err(|e| e.to_string()),
+            Err(utf8_err) => Err(format!("invalid UTF-8: {utf8_err}")),
+        };
+        let record = match parsed {
             Ok(rec) => rec,
             Err(err) => {
                 if idx + 1 == total {
                     tracing::warn!(
                         path = %confined.display(),
-                        line = line_no + 1,
+                        line = ln,
                         error = %err,
-                        "dropping truncated trailing JSONL line during recovery"
+                        "dropping truncated trailing JSONL line during recovery and truncating file"
                     );
+                    needs_truncate = true;
                     break;
                 }
                 return Err(RworkerError::Runtime(format!(
-                    "corrupt JSONL line {} in {}: {err}",
-                    line_no + 1,
+                    "corrupt JSONL line {ln} in {}: {err}",
                     confined.display()
                 )));
             }
         };
+        valid_end_offset = if has_lf { end_excl_lf + 1 } else { end_excl_lf };
+        last_valid_had_lf = has_lf;
         match record {
             TranscriptRecord::SessionHeader(h) => {
                 if header.is_none() {
@@ -204,6 +256,22 @@ pub async fn load_and_recover_transcript(
             TranscriptRecord::TurnEntry { entry } => entries.push(entry),
             meta @ TranscriptRecord::TurnMeta { .. } => metas.push(meta),
         }
+    }
+
+    let needs_append_newline = valid_end_offset > 0 && !last_valid_had_lf;
+    if needs_truncate || needs_append_newline {
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&confined)
+            .await?;
+        file.set_len(valid_end_offset as u64).await?;
+        if needs_append_newline {
+            file.seek(std::io::SeekFrom::Start(valid_end_offset as u64))
+                .await?;
+            file.write_all(b"\n").await?;
+        }
+        file.flush().await?;
     }
 
     let header = header.ok_or_else(|| {
@@ -336,7 +404,7 @@ pub async fn list_transcript_summaries(
         ));
     }
 
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     let cap = limit.unwrap_or(rows.len());
     Ok(rows.into_iter().take(cap).map(|(_, s)| s).collect())
 }
