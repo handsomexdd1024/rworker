@@ -876,6 +876,28 @@ async fn registry_truncates_large_read_and_spills_full_output() {
     assert!(result.output.contains("40 lines total"));
     let spilled = fs::read_to_string(&spill_path).expect("spill log exists");
     assert_eq!(spilled, raw_expected);
+
+    // The timeline detail must carry the same bounded/truncated payload as
+    // the tool output rather than the full raw file text.
+    match &result.detail {
+        IpcToolCallDetail::Read {
+            content: Some(content),
+            ..
+        } => {
+            assert_eq!(content, &result.output);
+            let detail_chars = content.chars().count();
+            assert_eq!(detail_chars, result.output.chars().count());
+            assert!(detail_chars < raw_expected.chars().count());
+            // Inline cap plus the short spill notice (path + line count).
+            assert!(
+                detail_chars <= ctx.spill.max_tool_output_chars + 512,
+                "detail too large: {detail_chars}"
+            );
+            assert!(content.contains("output truncated"));
+            assert!(!content.contains('\u{FFFD}'));
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -912,4 +934,93 @@ async fn argument_decoding_json_string_and_override_input() {
     assert_error(&unknown, "unknown tool");
     assert!(unknown.output.contains("Unknown tool"));
     assert!(matches!(unknown.detail, IpcToolCallDetail::Unknown { .. }));
+}
+
+#[tokio::test]
+async fn large_grep_output_truncates_search_detail_and_spills() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let cwd = cwd_dir.path();
+    let mut file_content = String::new();
+    let mut raw_expected = String::new();
+    for i in 1..=60u32 {
+        let line = format!("needle-{i:02}-{}", "y".repeat(800));
+        file_content.push_str(&line);
+        file_content.push('\n');
+        raw_expected.push_str(&format!("big-grep.txt:{i}:{line}\n"));
+    }
+    write_fixture(cwd, "big-grep.txt", &file_content);
+    assert!(raw_expected.chars().count() > 32_000);
+
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-big-grep");
+    let registry = BuiltInToolRegistry::new();
+    let call = make_call_with_id("grep", json!({"pattern": "needle"}), "large-grep");
+    let result = registry.execute(&call, &ctx).await;
+    assert_success(&result, "large grep");
+    assert!(result.output.contains("output truncated"));
+    match &result.detail {
+        IpcToolCallDetail::Search {
+            content: Some(content),
+            truncated: Some(truncated),
+            ..
+        } => {
+            assert_eq!(content, &result.output);
+            assert_eq!(*truncated, false, "results cap was not hit; only size cap");
+            let detail_chars = content.chars().count();
+            assert_eq!(detail_chars, result.output.chars().count());
+            assert!(detail_chars < raw_expected.chars().count());
+            assert!(
+                detail_chars <= ctx.spill.max_tool_output_chars + 512,
+                "search detail too large: {detail_chars}"
+            );
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
+    let spill_path = spill_dir
+        .path()
+        .join("session-big-grep")
+        .join("large-grep.log");
+    assert!(result.output.contains(&spill_path.display().to_string()));
+    assert!(result.output.contains("60 lines total"));
+    assert_eq!(
+        fs::read_to_string(&spill_path).expect("spill log"),
+        raw_expected
+    );
+}
+
+#[tokio::test]
+async fn large_write_detail_content_is_bounded() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let cwd = cwd_dir.path();
+    let content = format!("start\n{}\nend\n", "w".repeat(70_000));
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-big-write");
+    let registry = BuiltInToolRegistry::new();
+
+    let result = registry
+        .execute(
+            &make_call(
+                "write",
+                json!({"file_path": "large-write.txt", "content": content}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_success(&result, "large write");
+    assert_eq!(
+        fs::read_to_string(cwd.join("large-write.txt")).unwrap(),
+        content
+    );
+    match &result.detail {
+        IpcToolCallDetail::Write {
+            content: Some(detail),
+            ..
+        } => {
+            assert_eq!(detail.chars().count(), ctx.spill.max_tool_output_chars);
+            assert!(detail.contains("content truncated"));
+            assert!(detail.starts_with("start\n"));
+            assert!(detail.ends_with("end\n"));
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
 }

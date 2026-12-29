@@ -111,8 +111,17 @@ impl BuiltInToolRegistry {
         let truncated =
             truncate_and_spill(&result.output, &ctx.session_id, &call.call_id, &ctx.spill).await;
         if truncated.truncated {
-            result.output = truncated.content;
+            result.output = truncated.content.clone();
         }
+        bound_detail_content(
+            &mut result.detail,
+            if truncated.truncated {
+                Some(truncated.content.as_str())
+            } else {
+                None
+            },
+            ctx.spill.max_tool_output_chars,
+        );
         result
     }
 
@@ -955,6 +964,102 @@ fn parse_arguments(call: &ToolCall) -> Result<Value, String> {
         Ok(value) => Ok(value),
         Err(err) => Err(format!("Invalid JSON arguments: {err}")),
     }
+}
+
+/// Keeps IPC timeline detail payloads bounded by the same inline cap as tool
+/// output. For fields that mirror the tool output (`Read.content`,
+/// `Shell.output`, `Search.content`), the already-truncated/spilled output is
+/// copied in verbatim when truncation occurred. Other potentially large
+/// fields (write/edit text) are bounded independently.
+fn bound_detail_content(
+    detail: &mut IpcToolCallDetail,
+    truncated_output: Option<&str>,
+    max_chars: usize,
+) {
+    if max_chars == 0 {
+        return;
+    }
+    match detail {
+        IpcToolCallDetail::Read { content, .. }
+        | IpcToolCallDetail::Shell {
+            output: content, ..
+        }
+        | IpcToolCallDetail::Search { content, .. } => match truncated_output {
+            Some(replacement) => {
+                if content.is_some() {
+                    *content = Some(replacement.to_string());
+                }
+            }
+            None => bound_opt_text(content, max_chars),
+        },
+        IpcToolCallDetail::Write { content, .. } => bound_opt_text(content, max_chars),
+        IpcToolCallDetail::Edit {
+            old_string,
+            new_string,
+            unified_diff,
+            ..
+        } => {
+            bound_opt_text(old_string, max_chars);
+            bound_opt_text(new_string, max_chars);
+            bound_opt_text(unified_diff, max_chars);
+        }
+        IpcToolCallDetail::PlainText { text, .. } => bound_opt_text(text, max_chars),
+        IpcToolCallDetail::Plan { text } => {
+            let too_long = text.chars().count() > max_chars;
+            if too_long {
+                *text = truncate_detail_text(text, max_chars);
+            }
+        }
+        IpcToolCallDetail::Unknown { output, .. } => {
+            let replacement = match output {
+                Value::String(text) if text.chars().count() > max_chars => {
+                    Some(Value::String(truncate_detail_text(text, max_chars)))
+                }
+                _ => None,
+            };
+            if let Some(value) = replacement {
+                *output = value;
+            }
+        }
+    }
+}
+
+fn bound_opt_text(slot: &mut Option<String>, max_chars: usize) {
+    if max_chars == 0 {
+        return;
+    }
+    let too_long = slot
+        .as_deref()
+        .map(|text| text.chars().count() > max_chars)
+        .unwrap_or(false);
+    if too_long {
+        if let Some(text) = slot.take() {
+            *slot = Some(truncate_detail_text(&text, max_chars));
+        }
+    }
+}
+
+/// Bounds auxiliary detail text strictly within `max_chars` (including marker)
+/// on UTF-8 char boundaries, keeping balanced head/tail halves.
+fn truncate_detail_text(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    if max_chars == 0 || total <= max_chars {
+        return text.to_string();
+    }
+    let marker = "\n... [content truncated] ...\n";
+    let marker_len = marker.chars().count();
+    if max_chars <= marker_len + 2 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let keep = max_chars - marker_len;
+    let head_len = keep / 2;
+    let tail_len = keep - head_len;
+    let mut out = String::with_capacity(max_chars * 4);
+    out.extend(chars.iter().take(head_len));
+    out.push_str(marker);
+    out.extend(chars.iter().skip(total - tail_len));
+    out
 }
 
 fn read_error(

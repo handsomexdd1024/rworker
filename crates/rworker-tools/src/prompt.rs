@@ -92,7 +92,13 @@ fn parse_scalar(raw: &str) -> String {
 }
 
 fn split_key_value(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_start();
+    // Only column-zero keys are top-level YAML frontmatter keys. Indented lines
+    // belong to nested mappings/sequences (or block scalar content, which is
+    // handled before this function) and must never override top-level fields.
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
         return None;
     }
@@ -245,7 +251,9 @@ pub fn discover_skills(cwd: &Path) -> Vec<SkillMeta> {
             path,
         });
     }
-    skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    // Contract order is by `SKILL.md` path (directory name), not by the
+    // frontmatter `name` value; keep name as a deterministic same-path fallback.
+    skills.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.name.cmp(&b.name)));
     skills
 }
 
@@ -300,10 +308,10 @@ pub fn build_frozen_system_prompt(inp: &PromptFreezeInput) -> String {
     out
 }
 
-/// Builds `IpcCommand` entries for the skill index (sorted by skill name).
+/// Builds `IpcCommand` entries for the skill index (sorted by `SKILL.md` path).
 pub fn skill_commands(skills: &[SkillMeta]) -> Vec<IpcCommand> {
     let mut sorted = skills.to_vec();
-    sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    sorted.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.name.cmp(&b.name)));
     sorted
         .into_iter()
         .map(|skill| IpcCommand {

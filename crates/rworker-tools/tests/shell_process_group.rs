@@ -357,3 +357,45 @@ async fn registry_bash_defaults_reports_exit_timeout_and_cancel() {
         "canceled bash should return promptly"
     );
 }
+
+#[tokio::test]
+async fn registry_bash_large_output_truncates_shell_detail_and_spills() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let cwd = cwd_dir.path();
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-big-bash");
+    let registry = BuiltInToolRegistry::new();
+    let command = "i=0; while [ \"$i\" -lt 1200 ]; do printf 'bash-line-%04d-%s\\n' \"$i\" 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; i=$((i+1)); done";
+
+    let call = common::make_call_with_id("bash", json!({"command": command}), "large-bash");
+    let result = registry.execute(&call, &ctx).await;
+    assert_success(&result, "large bash output");
+    assert!(result.output.contains("output truncated"));
+    match &result.detail {
+        IpcToolCallDetail::Shell {
+            output: Some(detail),
+            exit_code,
+            ..
+        } => {
+            assert_eq!(*exit_code, Some(0));
+            assert_eq!(detail, &result.output);
+            let detail_chars = detail.chars().count();
+            assert_eq!(detail_chars, result.output.chars().count());
+            assert!(
+                detail_chars <= ctx.spill.max_tool_output_chars + 512,
+                "shell detail too large: {detail_chars}"
+            );
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
+    let spill_path = spill_dir
+        .path()
+        .join("session-big-bash")
+        .join("large-bash.log");
+    assert!(result.output.contains(&spill_path.display().to_string()));
+    assert!(result.output.contains("1200 lines total"));
+    let spilled = fs::read_to_string(&spill_path).expect("spill log exists");
+    assert!(spilled.contains("bash-line-0000-"));
+    assert!(spilled.contains("bash-line-1199-"));
+    assert!(spilled.chars().count() > 32_000);
+}

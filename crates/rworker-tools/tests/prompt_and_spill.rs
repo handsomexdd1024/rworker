@@ -78,6 +78,40 @@ fn frontmatter_parser_extracts_only_name_and_description() {
     let fields = parse_frontmatter_fields(escaped).expect("frontmatter");
     assert_eq!(fields.description.as_deref(), Some("say \"hi\"\nnext"));
 
+    // Nested mapping keys are not top-level YAML fields and must never
+    // override or populate name/description.
+    let nested = "---\nname: top-level\ndescription: top description\nmetadata:\n  name: nested-name\n  description: nested-desc\n  owners:\n    name: deep-name\n---\n";
+    let fields = parse_frontmatter_fields(nested).expect("nested frontmatter");
+    assert_eq!(fields.name.as_deref(), Some("top-level"));
+    assert_eq!(fields.description.as_deref(), Some("top description"));
+
+    let inline_map = "---\nname: inline-top\ndescription: inline-desc\nmetadata: { name: inline-nested, description: inline-nested-desc }\n---\n";
+    let fields = parse_frontmatter_fields(inline_map).expect("inline map frontmatter");
+    assert_eq!(fields.name.as_deref(), Some("inline-top"));
+    assert_eq!(fields.description.as_deref(), Some("inline-desc"));
+
+    let nested_only =
+        "---\nmetadata:\n  name: only-nested-name\n  description: only-nested-desc\n---\n";
+    let fields = parse_frontmatter_fields(nested_only).expect("nested-only frontmatter");
+    assert_eq!(fields.name, None);
+    assert_eq!(fields.description, None);
+
+    let tabbed = "---\nname: tab-top\ndescription: tab-desc\nmetadata:\n\tname: tab-nested\n\tdescription: tab-nested-desc\n---\n";
+    let fields = parse_frontmatter_fields(tabbed).expect("tabbed frontmatter");
+    assert_eq!(fields.name.as_deref(), Some("tab-top"));
+    assert_eq!(fields.description.as_deref(), Some("tab-desc"));
+
+    // Block scalar content lines may contain colon-looking text; they belong
+    // to the scalar value and never become top-level keys.
+    let block =
+        "---\nname: block-top\ndescription: |\n  name: inside\n  description: inside-desc\n---\n";
+    let fields = parse_frontmatter_fields(block).expect("block frontmatter");
+    assert_eq!(fields.name.as_deref(), Some("block-top"));
+    assert_eq!(
+        fields.description.as_deref(),
+        Some("name: inside\ndescription: inside-desc")
+    );
+
     assert!(parse_frontmatter_fields("no frontmatter here").is_none());
     assert!(parse_frontmatter_fields("---\nname: unclosed\ndescription: x\nbody").is_none());
     let empty = parse_frontmatter_fields("---\n---\nbody").expect("empty frontmatter valid");
@@ -105,6 +139,82 @@ fn discover_skills_is_lexicographic_and_lazy() {
 
     let empty = tempfile::tempdir().expect("empty");
     assert!(discover_skills(empty.path()).is_empty());
+}
+
+#[test]
+fn nested_metadata_never_leaks_into_discovered_skills_or_prompt() {
+    let dir = tempfile::tempdir().expect("cwd");
+    write_fixture(
+        dir.path(),
+        ".agents/skills/top-skill/SKILL.md",
+        "---\nname: top-skill\ndescription: top desc\nmetadata:\n  name: nested-name\n  description: nested-desc\n---\nBODY\n",
+    );
+    write_fixture(
+        dir.path(),
+        ".agents/skills/nested-only/SKILL.md",
+        "---\nmetadata:\n  name: only-nested-name\n  description: only-nested-desc\n---\nBODY\n",
+    );
+
+    let skills = discover_skills(dir.path());
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "top-skill");
+    assert_eq!(skills[0].description, "top desc");
+    let prompt = build_frozen_system_prompt(&PromptFreezeInput {
+        session_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        cwd: dir.path().to_path_buf(),
+        system_prompt: None,
+        append_system_prompt: None,
+    });
+    assert!(prompt.contains("- top-skill: top desc"));
+    assert!(!prompt.contains("nested-name"));
+    assert!(!prompt.contains("nested-desc"));
+    assert!(!prompt.contains("only-nested-name"));
+    assert!(!prompt.contains("only-nested-desc"));
+}
+
+#[test]
+fn skill_order_follows_skill_md_path_not_frontmatter_name() {
+    let dir = tempfile::tempdir().expect("cwd");
+    write_fixture(
+        dir.path(),
+        ".agents/skills/a-dir/SKILL.md",
+        "---\nname: zeta\ndescription: Zeta from a-dir\n---\nBODY\n",
+    );
+    write_fixture(
+        dir.path(),
+        ".agents/skills/b-dir/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha from b-dir\n---\nBODY\n",
+    );
+
+    let skills = discover_skills(dir.path());
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["zeta", "alpha"]);
+    assert!(skills[0].path.ends_with("a-dir/SKILL.md"));
+    assert!(skills[1].path.ends_with("b-dir/SKILL.md"));
+
+    let commands = skill_commands(&skills);
+    let command_names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(command_names, ["zeta", "alpha"]);
+    assert_eq!(commands[0].description, "Zeta from a-dir");
+    assert_eq!(commands[1].description, "Alpha from b-dir");
+
+    let prompt = build_frozen_system_prompt(&PromptFreezeInput {
+        session_id: "55555555-5555-4555-8555-555555555555".to_string(),
+        cwd: dir.path().to_path_buf(),
+        system_prompt: None,
+        append_system_prompt: None,
+    });
+    let pos_zeta = prompt.find("- zeta: Zeta from a-dir").expect("zeta entry");
+    let pos_alpha = prompt
+        .find("- alpha: Alpha from b-dir")
+        .expect("alpha entry");
+    assert!(pos_zeta < pos_alpha, "prompt skills must follow path order");
+
+    // Invocation still resolves by skill name regardless of index order.
+    assert_eq!(
+        resolve_skill_command(&skills, "/alpha", "arg"),
+        Some("/alpha arg".to_string())
+    );
 }
 
 #[test]
