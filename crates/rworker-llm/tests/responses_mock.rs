@@ -1028,25 +1028,29 @@ async fn bili_rewrite_uses_no_proxy_client_and_off_disables_proxy() {
     ])
     .await;
 
-    let env_guard = EnvGuard::set_invalid_proxies();
     let lo = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .expect("build no_proxy client");
     let ext = reqwest::Client::builder()
+        .proxy(
+            reqwest::Proxy::all("http://127.0.0.1:1")
+                .expect("build unreachable proxy for external client"),
+        )
         .connect_timeout(Duration::from_secs(5))
         .build()
         .expect("build external client");
-    // Prove the proxy environment is actively pointing at an unreachable proxy so
-    // that success below depends on the loopback `.no_proxy()` client.
+    // Prove the external client actively routes through an unreachable proxy so
+    // that success below depends on the loopback `.no_proxy()` client, without
+    // mutating process-global environment variables in parallel tests.
     let ext_probe = ext
         .get(format!("{}/proxy-probe", server.url()))
         .send()
         .await;
     assert!(
         ext_probe.is_err(),
-        "external client must inherit the invalid proxy environment"
+        "external client configured with an unreachable proxy must fail"
     );
 
     let cfg = ResponsesClientConfig {
@@ -1098,7 +1102,6 @@ async fn bili_rewrite_uses_no_proxy_client_and_off_disables_proxy() {
         requests[1].headers.get("authorization").map(String::as_str),
         Some("Bearer sk-direct")
     );
-    drop(env_guard);
 }
 
 #[tokio::test]
@@ -1309,7 +1312,386 @@ async fn failed_incomplete_error_and_malformed_sse_events_surface_api_errors() {
 }
 
 #[tokio::test]
-async fn sse_event_name_fallback_and_eof_fallback_completion() {
+async fn completed_response_output_fallback_is_raw_byte_faithful_and_dedupes() {
+    let dedup_message_raw = r#"{"type":"message","id":"m1","status":"completed","content":[{"type":"output_text","text":"Already done"}]}"#;
+    let reasoning_out_raw = r#"{"type":"reasoning","id":"rs_out","summary":[{"type":"summary_text","text":"thought out"}],"encrypted_content":"enc_out","status":"completed","z_extra":  7,"a_extra":{"x": 1,  "y":2}}"#;
+    let message_out_raw = r#"{"type":"message","id":"m2","status":"completed","content":[{"type":"output_text","text":"World"}]}"#;
+    let function_out_raw = r#"{"type":"function_call","id":"fc_out","call_id":"call_out","name":"read_file","arguments":"{\"path\":   \"b.rs\", \"flag\":true}","status":"completed"}"#;
+    let completed_data = format!(
+        r#"{{"type":"response.completed","response":{{"status":"completed","usage":{{"input_tokens":30,"output_tokens":9,"output_tokens_details":{{"reasoning_tokens":2}}}},"output":[{reasoning_out_raw},{dedup_message_raw},{message_out_raw},{function_out_raw}]}}}}"#
+    );
+    let done_m1_data = format!(
+        r#"{{"type":"response.output_item.done","output_index":0,"item":{dedup_message_raw}}}"#
+    );
+    let chunks = vec![
+        ev(
+            "response.created",
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_out", "status": "in_progress"}
+            }),
+        ),
+        ev(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "m1",
+                "delta": "Already done"
+            }),
+        ),
+        (0, sse_event("response.output_item.done", &done_m1_data)),
+        (0, sse_event("response.completed", &completed_data)),
+    ];
+    let server = MockServer::start(vec![Script::sse(chunks)]).await;
+    let driver = driver_for(&server.url(), None, 0);
+
+    let events = collect_ok(&driver, base_request(vec![]))
+        .await
+        .expect("response.completed with response.output should stream");
+    let done_items: Vec<&AssistantItem> = events
+        .iter()
+        .filter_map(|event| match event {
+            LlmStreamEvent::ItemDone(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        done_items.len(),
+        4,
+        "m1 must be emitted once via output_item.done; rs_out, m2, fc_out via completed fallback"
+    );
+
+    match done_items[0] {
+        AssistantItem::Message { id, text, .. } => {
+            assert_eq!(id, "m1");
+            assert_eq!(text, "Already done");
+        }
+        other => panic!("expected deduplicated message m1 first, got {other:?}"),
+    }
+    match done_items[1] {
+        AssistantItem::Reasoning {
+            id,
+            encrypted_content,
+            summary,
+            status,
+            extra,
+        } => {
+            assert_eq!(id, "rs_out");
+            assert_eq!(encrypted_content.as_deref(), Some("enc_out"));
+            assert_eq!(status.as_deref(), Some("completed"));
+            assert_eq!(summary.len(), 1);
+            assert_eq!(summary[0].kind, "summary_text");
+            assert_eq!(summary[0].text, "thought out");
+            let keys: Vec<&str> = extra.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                vec!["z_extra", "a_extra"],
+                "response.output reasoning extra must keep insertion order"
+            );
+            assert_eq!(extra["z_extra"].get().trim(), "7");
+            assert_eq!(
+                extra["a_extra"].get(),
+                r#"{"x": 1,  "y":2}"#,
+                "response.output reasoning extra raw bytes must survive completed finalization"
+            );
+        }
+        other => panic!("expected reasoning rs_out second, got {other:?}"),
+    }
+    match done_items[2] {
+        AssistantItem::Message { id, text, .. } => {
+            assert_eq!(id, "m2");
+            assert_eq!(text, "World");
+        }
+        other => panic!("expected message m2 third, got {other:?}"),
+    }
+    match done_items[3] {
+        AssistantItem::FunctionCall {
+            id,
+            call_id,
+            name,
+            arguments_raw,
+        } => {
+            assert_eq!(id, "fc_out");
+            assert_eq!(call_id, "call_out");
+            assert_eq!(name, "read_file");
+            assert_eq!(
+                arguments_raw.get(),
+                r#""{\"path\":   \"b.rs\", \"flag\":true}""#,
+                "response.output function_call arguments_raw must remain byte-identical"
+            );
+        }
+        other => panic!("expected function_call fc_out fourth, got {other:?}"),
+    }
+
+    let (response_id, usage) = expect_completed(&events);
+    assert_eq!(
+        response_id, "resp_out",
+        "completed without response.id must preserve earlier response_id"
+    );
+    assert_eq!(usage.input_tokens, 30);
+    assert_eq!(usage.output_tokens, 9);
+    assert_eq!(usage.reasoning_tokens, 2);
+    assert_eq!(usage.total_context_tokens, 30);
+    assert_eq!(usage.cached_input_tokens, 0);
+}
+
+#[tokio::test]
+async fn completed_without_output_finalizes_accumulated_deltas_and_done_events() {
+    let chunks = vec![
+        ev(
+            "response.created",
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_delta", "status": "in_progress"}
+            }),
+        ),
+        ev(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "m_delta",
+                "delta": "Hel"
+            }),
+        ),
+        ev(
+            "response.output_text.delta",
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "m_delta",
+                "delta": "lo"
+            }),
+        ),
+        ev(
+            "response.output_text.done",
+            json!({
+                "type": "response.output_text.done",
+                "item_id": "m_delta",
+                "text": "Hello!"
+            }),
+        ),
+        ev(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_delta",
+                "summary_index": 0,
+                "delta": "think "
+            }),
+        ),
+        ev(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_delta",
+                "summary_index": 0,
+                "delta": "more"
+            }),
+        ),
+        ev(
+            "response.reasoning_summary_text.done",
+            json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": "rs_delta",
+                "summary_index": 0,
+                "text": "think more"
+            }),
+        ),
+        ev(
+            "response.reasoning_summary_part.done",
+            json!({
+                "type": "response.reasoning_summary_part.done",
+                "item_id": "rs_delta",
+                "summary_index": 0,
+                "part": {"type": "summary_text", "text": "think more"}
+            }),
+        ),
+        ev(
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_delta",
+                    "call_id": "call_delta",
+                    "name": "write_file"
+                }
+            }),
+        ),
+        ev(
+            "response.function_call_arguments.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_delta",
+                "call_id": "call_delta",
+                "delta": "{\"path\":"
+            }),
+        ),
+        ev(
+            "response.function_call_arguments.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_delta",
+                "delta": "\"c.rs\"}"
+            }),
+        ),
+        ev(
+            "response.function_call_arguments.done",
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_delta",
+                "arguments": "{\"path\":   \"c.rs\"}"
+            }),
+        ),
+        ev(
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 3,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_delta2",
+                    "call_id": "call_delta2",
+                    "name": "read_file"
+                }
+            }),
+        ),
+        ev(
+            "response.function_call_arguments.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_delta2",
+                "delta": "{\"path\":"
+            }),
+        ),
+        ev(
+            "response.function_call_arguments.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_delta2",
+                "delta": "\"d.rs\"}"
+            }),
+        ),
+        ev(
+            "response.completed",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_delta",
+                    "status": "completed",
+                    "usage": {"input_tokens": 20, "output_tokens": 5}
+                }
+            }),
+        ),
+    ];
+    let server = MockServer::start(vec![Script::sse(chunks)]).await;
+    let driver = driver_for(&server.url(), None, 0);
+
+    let events = collect_ok(&driver, base_request(vec![]))
+        .await
+        .expect("completed without response.output should finalize accumulated deltas");
+    let added_calls: Vec<(&str, &str, &str)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LlmStreamEvent::FunctionCallAdded {
+                item_id,
+                call_id,
+                name,
+            } => Some((item_id.as_str(), call_id.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        added_calls,
+        vec![
+            ("fc_delta", "call_delta", "write_file"),
+            ("fc_delta2", "call_delta2", "read_file")
+        ]
+    );
+
+    let done_items: Vec<&AssistantItem> = events
+        .iter()
+        .filter_map(|event| match event {
+            LlmStreamEvent::ItemDone(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        done_items.len(),
+        4,
+        "message, reasoning, and both function_call items must be finalized before Completed"
+    );
+    match done_items[0] {
+        AssistantItem::Message { id, text, .. } => {
+            assert_eq!(id, "m_delta");
+            assert_eq!(text, "Hello!", "output_text.done text must finalize the message");
+        }
+        other => panic!("expected message m_delta first, got {other:?}"),
+    }
+    match done_items[1] {
+        AssistantItem::Reasoning {
+            id,
+            encrypted_content,
+            summary,
+            status,
+            extra,
+        } => {
+            assert_eq!(id, "rs_delta");
+            assert_eq!(encrypted_content, &None);
+            assert_eq!(status, &None);
+            assert!(extra.is_empty());
+            assert_eq!(summary.len(), 1);
+            assert_eq!(summary[0].kind, "summary_text");
+            assert_eq!(summary[0].text, "think more");
+        }
+        other => panic!("expected reasoning rs_delta second, got {other:?}"),
+    }
+    match done_items[2] {
+        AssistantItem::FunctionCall {
+            id,
+            call_id,
+            name,
+            arguments_raw,
+        } => {
+            assert_eq!(id, "fc_delta");
+            assert_eq!(call_id, "call_delta");
+            assert_eq!(name, "write_file");
+            assert_eq!(
+                arguments_raw.get(),
+                r#""{\"path\":   \"c.rs\"}""#,
+                "function_call_arguments.done must override accumulated arguments"
+            );
+        }
+        other => panic!("expected function_call fc_delta third, got {other:?}"),
+    }
+    match done_items[3] {
+        AssistantItem::FunctionCall {
+            id,
+            call_id,
+            name,
+            arguments_raw,
+        } => {
+            assert_eq!(id, "fc_delta2");
+            assert_eq!(call_id, "call_delta2");
+            assert_eq!(name, "read_file");
+            assert_eq!(
+                arguments_raw.get(),
+                r#""{\"path\":\"d.rs\"}""#,
+                "accumulated function_call_arguments.delta must become arguments_raw"
+            );
+        }
+        other => panic!("expected function_call fc_delta2 fourth, got {other:?}"),
+    }
+
+    let (response_id, usage) = expect_completed(&events);
+    assert_eq!(response_id, "resp_delta");
+    assert_eq!(usage.input_tokens, 20);
+    assert_eq!(usage.output_tokens, 5);
+    assert_eq!(usage.total_context_tokens, 20);
+}
+
+#[tokio::test]
+async fn sse_event_name_fallback_and_premature_eof_surfaces_stream_error() {
     let server = MockServer::start(vec![
         Script::sse(vec![
             (
@@ -1348,6 +1730,12 @@ async fn sse_event_name_fallback_and_eof_fallback_completion() {
                 }),
             ),
         ]),
+        Script::sse(vec![]),
+        Script::http(
+            200,
+            &[("content-type", "application/json")],
+            r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#,
+        ),
     ])
     .await;
     let driver = driver_for(&server.url(), None, 0);
@@ -1377,16 +1765,66 @@ async fn sse_event_name_fallback_and_eof_fallback_completion() {
         }
     );
 
-    let events_eof = collect_ok(&driver, base_request(vec![]))
+    let mut stream_eof = driver
+        .stream_response(base_request(vec![]), CancellationToken::new())
         .await
-        .expect("EOF without response.completed should still complete");
+        .expect("HTTP request for truncated stream should start");
+    let first_eof = stream_eof
+        .next()
+        .await
+        .expect("truncated stream must first yield response.created")
+        .expect("response.created event ok");
     assert!(matches!(
-        events_eof.first(),
-        Some(LlmStreamEvent::ResponseCreated { response_id }) if response_id == "resp_eof"
+        first_eof,
+        LlmStreamEvent::ResponseCreated { response_id } if response_id == "resp_eof"
     ));
-    let (response_id_eof, usage_eof) = expect_completed(&events_eof);
-    assert_eq!(response_id_eof, "resp_eof");
-    assert_eq!(usage_eof, &NormalizedUsage::default());
+    let eof_err = stream_eof
+        .next()
+        .await
+        .expect("premature EOF without response.completed must surface an error item");
+    match eof_err {
+        Err(LlmError::Stream(message)) => {
+            assert!(
+                message.contains("response.completed"),
+                "stream error must mention response.completed, message={message}"
+            );
+        }
+        other => panic!("expected Stream error for premature EOF, got {other:?}"),
+    }
+    assert!(
+        stream_eof.next().await.is_none(),
+        "stream must stop after premature EOF error"
+    );
+
+    let mut empty_stream = driver
+        .stream_response(base_request(vec![]), CancellationToken::new())
+        .await
+        .expect("empty 200 HTTP body still yields a stream wrapper");
+    let empty_item = empty_stream
+        .next()
+        .await
+        .expect("empty SSE body must not fabricate a successful completion");
+    assert!(
+        matches!(empty_item, Err(LlmError::Stream(_))),
+        "empty SSE body must yield LlmError::Stream, got {empty_item:?}"
+    );
+    assert!(empty_stream.next().await.is_none());
+
+    let mut json_stream = driver
+        .stream_response(base_request(vec![]), CancellationToken::new())
+        .await
+        .expect("non-SSE 200 JSON body still yields a stream wrapper");
+    let json_item = json_stream
+        .next()
+        .await
+        .expect("non-SSE 200 JSON body must surface an error");
+    match json_item {
+        Err(LlmError::Stream(_)) | Err(LlmError::ApiError { .. }) => {}
+        other => panic!(
+            "non-SSE 200 JSON error body must not fabricate completion, got {other:?}"
+        ),
+    }
+    assert!(json_stream.next().await.is_none());
 }
 
 #[tokio::test]
@@ -1449,49 +1887,56 @@ async fn cancellation_prevents_request_and_interrupts_live_stream() {
     assert!(stream.next().await.is_none());
 }
 
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<String>)>,
-}
+#[tokio::test]
+async fn cancellation_preempts_buffered_events_before_yielding_completed() {
+    let chunks = vec![
+        ev(
+            "response.created",
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_buffered", "status": "in_progress"}
+            }),
+        ),
+        ev(
+            "response.completed",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_buffered",
+                    "status": "completed",
+                    "usage": {"input_tokens": 4, "output_tokens": 2}
+                }
+            }),
+        ),
+    ];
+    let server = MockServer::start(vec![Script::sse(chunks)]).await;
+    let driver = driver_for(&server.url(), None, 0);
 
-impl EnvGuard {
-    fn set_invalid_proxies() -> Self {
-        const NAMES: [&str; 8] = [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ];
-        let saved: Vec<(&'static str, Option<String>)> = NAMES
-            .iter()
-            .map(|name| (*name, std::env::var(name).ok()))
-            .collect();
-        std::env::remove_var("NO_PROXY");
-        std::env::remove_var("no_proxy");
-        for name in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            std::env::set_var(name, "http://127.0.0.1:1");
-        }
-        Self { saved }
-    }
-}
+    let token = CancellationToken::new();
+    let mut stream = driver
+        .stream_response(base_request(vec![]), token.clone())
+        .await
+        .expect("live request");
+    let first = stream
+        .next()
+        .await
+        .expect("first event")
+        .expect("first event ok");
+    assert!(matches!(
+        first,
+        LlmStreamEvent::ResponseCreated { response_id } if response_id == "resp_buffered"
+    ));
 
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (name, value) in &self.saved {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
+    // Give the mock server time to flush response.completed into the client's
+    // buffered SSE stream, then cancel before polling the next item.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    token.cancel();
+    let next = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("cancellation must preempt buffered events promptly");
+    assert!(
+        matches!(next, Some(Err(LlmError::Canceled))),
+        "cancellation must deterministically preempt buffered Completed, got {next:?}"
+    );
+    assert!(stream.next().await.is_none());
 }

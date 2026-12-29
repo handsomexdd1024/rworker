@@ -9,7 +9,8 @@
 //! Endpoint resolution reuses `rworker-wire`'s bili rewrite and routes loopback
 //! endpoints through the caller-supplied `.no_proxy()` client.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::time::Duration;
 
 use eventsource_stream::{Event as SseEvent, EventStreamError, Eventsource};
@@ -32,15 +33,31 @@ use tokio_util::sync::CancellationToken;
 const SSE_INCLUDE: &str = "reasoning.encrypted_content";
 const DEFAULT_BACKOFF_BASE_MS: u64 = 200;
 const MAX_BACKOFF_MS: u64 = 5_000;
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
 
 /// Configuration for the Responses driver.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResponsesClientConfig {
     pub upstream_base_url: String,
     pub bili_proxy_url: Option<String>,
     pub api_key: Option<String>,
     pub max_retries: u32,
     pub connect_timeout_ms: u64,
+}
+
+impl fmt::Debug for ResponsesClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesClientConfig")
+            .field("upstream_base_url", &self.upstream_base_url)
+            .field("bili_proxy_url", &self.bili_proxy_url)
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| "[REDACTED]".to_string()),
+            )
+            .field("max_retries", &self.max_retries)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
 }
 
 /// One logical model turn to stream from `/v1/responses`.
@@ -206,8 +223,12 @@ impl LlmDriver for ResponsesDriver {
                         cancel: c.clone(),
                         response_id: None,
                         call_ids: HashMap::new(),
+                        pending_events: VecDeque::new(),
+                        finalized_item_ids: HashSet::new(),
+                        fallback_items: IndexMap::new(),
                         completed: false,
                         terminated: false,
+                        cancel_reported: false,
                     };
                     let stream = build_event_stream(state);
                     return Ok(stream);
@@ -256,7 +277,7 @@ impl LlmDriver for ResponsesDriver {
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     if let Some(value) = headers.get("retry-after-ms") {
-        if let Some(text) = value.to_str().ok() {
+        if let Ok(text) = value.to_str() {
             let trimmed = text.trim();
             if let Ok(ms) = trimmed.parse::<u64>() {
                 return Some(ms);
@@ -269,7 +290,7 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         }
     }
     if let Some(value) = headers.get("retry-after") {
-        if let Some(text) = value.to_str().ok() {
+        if let Ok(text) = value.to_str() {
             let trimmed = text.trim();
             if let Ok(secs) = trimmed.parse::<u64>() {
                 return Some(secs.saturating_mul(1000));
@@ -286,7 +307,7 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 
 fn backoff_delay_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
     if let Some(hint) = retry_after_ms {
-        return hint;
+        return hint.min(MAX_RETRY_AFTER_MS);
     }
     let exponent = attempt.saturating_sub(1).min(10);
     DEFAULT_BACKOFF_BASE_MS
@@ -354,8 +375,80 @@ struct SseStreamState {
     cancel: CancellationToken,
     response_id: Option<String>,
     call_ids: HashMap<String, String>,
+    pending_events: VecDeque<LlmStreamEvent>,
+    finalized_item_ids: HashSet<String>,
+    fallback_items: IndexMap<String, FallbackItem>,
     completed: bool,
     terminated: bool,
+    cancel_reported: bool,
+}
+
+/// Accumulates streamed item content so `response.completed` can synthesize
+/// authoritative `ItemDone` events when `response.output` is absent.
+enum FallbackItem {
+    Message {
+        text: String,
+    },
+    Reasoning {
+        summary_parts: BTreeMap<u64, String>,
+        reasoning_text: String,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+impl FallbackItem {
+    fn into_assistant_item(self, id: String) -> Option<AssistantItem> {
+        match self {
+            FallbackItem::Message { text } => Some(AssistantItem::Message {
+                id,
+                text,
+                status: None,
+            }),
+            FallbackItem::Reasoning {
+                summary_parts,
+                reasoning_text,
+            } => {
+                let mut summary: Vec<ReasoningSummaryPart> = summary_parts
+                    .into_iter()
+                    .map(|(_, text)| ReasoningSummaryPart {
+                        kind: "summary_text".to_string(),
+                        text,
+                    })
+                    .collect();
+                if summary.is_empty() && !reasoning_text.is_empty() {
+                    summary.push(ReasoningSummaryPart {
+                        kind: "summary_text".to_string(),
+                        text: reasoning_text,
+                    });
+                }
+                Some(AssistantItem::Reasoning {
+                    id,
+                    encrypted_content: None,
+                    summary,
+                    status: None,
+                    extra: IndexMap::new(),
+                })
+            }
+            FallbackItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let encoded = serde_json::to_string(&arguments).unwrap_or_else(|_| "\"\"".to_string());
+                let arguments_raw = RawValue::from_string(encoded).ok()?;
+                Some(AssistantItem::FunctionCall {
+                    id,
+                    call_id,
+                    name,
+                    arguments_raw,
+                })
+            }
+        }
+    }
 }
 
 fn build_event_stream(
@@ -363,13 +456,25 @@ fn build_event_stream(
 ) -> BoxStream<'static, Result<LlmStreamEvent, LlmError>> {
     futures::stream::unfold(state, |mut state| async move {
         loop {
+            if !state.cancel_reported && state.cancel.is_cancelled() {
+                state.cancel_reported = true;
+                state.terminated = true;
+                state.pending_events.clear();
+                return Some((Err(LlmError::Canceled), state));
+            }
+            if let Some(event) = state.pending_events.pop_front() {
+                return Some((Ok(event), state));
+            }
             if state.terminated {
                 return None;
             }
             let cancel = state.cancel.clone();
             let next = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
+                    state.cancel_reported = true;
                     state.terminated = true;
+                    state.pending_events.clear();
                     return Some((Err(LlmError::Canceled), state));
                 }
                 ev = state.events.next() => ev,
@@ -378,12 +483,12 @@ fn build_event_stream(
                 None => {
                     state.terminated = true;
                     if !state.completed {
-                        state.completed = true;
-                        let event = LlmStreamEvent::Completed {
-                            response_id: state.response_id.clone().unwrap_or_default(),
-                            usage: NormalizedUsage::default(),
-                        };
-                        return Some((Ok(event), state));
+                        return Some((
+                            Err(LlmError::Stream(
+                                "SSE stream ended before response.completed".to_string(),
+                            )),
+                            state,
+                        ));
                     }
                     return None;
                 }
@@ -471,6 +576,26 @@ fn handle_sse_event(
             let call_id = required_str(item, "call_id", "response.output_item.added item")?;
             let name = required_str(item, "name", "response.output_item.added item")?;
             state.call_ids.insert(item_id.clone(), call_id.clone());
+            match state.fallback_items.get_mut(&item_id) {
+                Some(FallbackItem::FunctionCall {
+                    call_id: stored_call_id,
+                    name: stored_name,
+                    ..
+                }) => {
+                    *stored_call_id = call_id.clone();
+                    *stored_name = name.clone();
+                }
+                _ => {
+                    state.fallback_items.insert(
+                        item_id.clone(),
+                        FallbackItem::FunctionCall {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: String::new(),
+                        },
+                    );
+                }
+            }
             Ok(Some(LlmStreamEvent::FunctionCallAdded {
                 item_id,
                 call_id,
@@ -480,11 +605,46 @@ fn handle_sse_event(
         "response.output_text.delta" => {
             let item_id = item_id_from_top(&value, "response.output_text.delta")?;
             let delta = required_str(&value, "delta", "response.output_text.delta")?;
+            let slot = state
+                .fallback_items
+                .entry(item_id.clone())
+                .or_insert_with(|| FallbackItem::Message {
+                    text: String::new(),
+                });
+            if let FallbackItem::Message { text } = slot {
+                text.push_str(&delta);
+            }
             Ok(Some(LlmStreamEvent::TextDelta { item_id, delta }))
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             let item_id = item_id_from_top(&value, &event_type)?;
             let delta = required_str(&value, "delta", &event_type)?;
+            let is_summary = event_type == "response.reasoning_summary_text.delta";
+            let summary_index = value
+                .get("summary_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let slot = state
+                .fallback_items
+                .entry(item_id.clone())
+                .or_insert_with(|| FallbackItem::Reasoning {
+                    summary_parts: BTreeMap::new(),
+                    reasoning_text: String::new(),
+                });
+            if let FallbackItem::Reasoning {
+                summary_parts,
+                reasoning_text,
+            } = slot
+            {
+                if is_summary {
+                    summary_parts
+                        .entry(summary_index)
+                        .or_default()
+                        .push_str(&delta);
+                } else {
+                    reasoning_text.push_str(&delta);
+                }
+            }
             Ok(Some(LlmStreamEvent::ReasoningDelta { item_id, delta }))
         }
         "response.function_call_arguments.delta" => {
@@ -496,16 +656,133 @@ fn handle_sse_event(
                 .map(str::to_string)
                 .or_else(|| state.call_ids.get(&item_id).cloned())
                 .unwrap_or_default();
+            let slot = state
+                .fallback_items
+                .entry(item_id.clone())
+                .or_insert_with(|| FallbackItem::FunctionCall {
+                    call_id: call_id.clone(),
+                    name: String::new(),
+                    arguments: String::new(),
+                });
+            if let FallbackItem::FunctionCall {
+                call_id: stored_call_id,
+                arguments,
+                ..
+            } = slot
+            {
+                if stored_call_id.is_empty() && !call_id.is_empty() {
+                    *stored_call_id = call_id.clone();
+                }
+                arguments.push_str(&delta);
+            }
             Ok(Some(LlmStreamEvent::FunctionCallArgsDelta {
                 item_id,
                 call_id,
                 delta,
             }))
         }
-        "response.output_text.done"
-        | "response.reasoning_summary_text.done"
-        | "response.reasoning_summary_part.done"
-        | "response.function_call_arguments.done" => {
+        "response.output_text.done" => {
+            if let (Some(item_id), Some(text)) = (
+                optional_item_id_from_top(&value),
+                value.get("text").and_then(Value::as_str),
+            ) {
+                match state.fallback_items.get_mut(&item_id) {
+                    Some(FallbackItem::Message { text: stored }) => {
+                        *stored = text.to_string();
+                    }
+                    _ => {
+                        state.fallback_items.insert(
+                            item_id,
+                            FallbackItem::Message {
+                                text: text.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            tracing::trace!(target: "rworker_llm", event = event_type, "consuming SSE done event");
+            Ok(None)
+        }
+        "response.reasoning_summary_text.done" => {
+            if let (Some(item_id), Some(text)) = (
+                optional_item_id_from_top(&value),
+                value.get("text").and_then(Value::as_str),
+            ) {
+                let summary_index = value
+                    .get("summary_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                set_reasoning_summary_part(state, item_id, summary_index, text);
+            }
+            tracing::trace!(target: "rworker_llm", event = event_type, "consuming SSE done event");
+            Ok(None)
+        }
+        "response.reasoning_summary_part.done" => {
+            if let Some(item_id) = optional_item_id_from_top(&value) {
+                let part = value.get("part");
+                let text = part
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("text").and_then(Value::as_str));
+                if let Some(text) = text {
+                    let summary_index = value
+                        .get("summary_index")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            part.and_then(|p| p.get("index"))
+                                .and_then(Value::as_u64)
+                        })
+                        .unwrap_or(0);
+                    set_reasoning_summary_part(state, item_id, summary_index, text);
+                }
+            }
+            tracing::trace!(target: "rworker_llm", event = event_type, "consuming SSE done event");
+            Ok(None)
+        }
+        "response.function_call_arguments.done" => {
+            if let Some(item_id) = optional_item_id_from_top(&value) {
+                let arguments = value
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let event_call_id = value
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| state.call_ids.get(&item_id).cloned());
+                match state.fallback_items.get_mut(&item_id) {
+                    Some(FallbackItem::FunctionCall {
+                        call_id: stored_call_id,
+                        arguments: stored_arguments,
+                        ..
+                    }) => {
+                        if let Some(arguments) = arguments {
+                            *stored_arguments = arguments;
+                        }
+                        if stored_call_id.is_empty() {
+                            if let Some(call_id) = event_call_id {
+                                *stored_call_id = call_id;
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(arguments) = arguments {
+                            state.fallback_items.insert(
+                                item_id,
+                                FallbackItem::FunctionCall {
+                                    call_id: event_call_id.unwrap_or_default(),
+                                    name: value
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    arguments,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             tracing::trace!(target: "rworker_llm", event = event_type, "consuming SSE done event");
             Ok(None)
         }
@@ -521,8 +798,19 @@ fn handle_sse_event(
                 ));
             };
             match parse_output_item(item_raw.as_ref(), fallback_id.as_deref())? {
-                Some(item) => Ok(Some(LlmStreamEvent::ItemDone(item))),
+                Some(item) => {
+                    let item_id = assistant_item_id(&item).to_string();
+                    state.finalized_item_ids.insert(item_id.clone());
+                    state.fallback_items.shift_remove(&item_id);
+                    Ok(Some(LlmStreamEvent::ItemDone(item)))
+                }
                 None => {
+                    if let Some(item_id) = fallback_id
+                        .or_else(|| output_item_id_from_raw(item_raw.as_ref()))
+                    {
+                        state.finalized_item_ids.insert(item_id.clone());
+                        state.fallback_items.shift_remove(&item_id);
+                    }
                     tracing::trace!(
                         target: "rworker_llm",
                         "ignoring unsupported output_item.done item type"
@@ -532,15 +820,22 @@ fn handle_sse_event(
             }
         }
         "response.completed" => {
-            let response_id = response_id_from(&value).unwrap_or_default();
-            state.response_id = Some(response_id.clone());
+            let response_id = response_id_from(&value)
+                .filter(|id| !id.is_empty())
+                .or_else(|| state.response_id.clone())
+                .unwrap_or_default();
+            if !response_id.is_empty() {
+                state.response_id = Some(response_id.clone());
+            }
             let usage = parse_usage(&value);
-            state.completed = true;
-            state.terminated = true;
-            Ok(Some(LlmStreamEvent::Completed {
+            finalize_completed_items(state, data)?;
+            state.pending_events.push_back(LlmStreamEvent::Completed {
                 response_id,
                 usage,
-            }))
+            });
+            state.completed = true;
+            state.terminated = true;
+            Ok(None)
         }
         "response.failed" => {
             let (code, message, retryable) = extract_api_error(&value);
@@ -581,9 +876,118 @@ fn handle_sse_event(
             })
         }
         other => {
-            tracing::debug!(target: "rworker_llm", event = other, "ignoring unknown Responses SSE event");
+            tracing::trace!(target: "rworker_llm", event = other, "ignoring unknown Responses SSE event");
             Ok(None)
         }
+    }
+}
+
+fn optional_item_id_from_top(value: &Value) -> Option<String> {
+    value
+        .get("item_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("item")
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string)
+}
+
+fn set_reasoning_summary_part(
+    state: &mut SseStreamState,
+    item_id: String,
+    summary_index: u64,
+    text: &str,
+) {
+    let slot = state
+        .fallback_items
+        .entry(item_id)
+        .or_insert_with(|| FallbackItem::Reasoning {
+            summary_parts: BTreeMap::new(),
+            reasoning_text: String::new(),
+        });
+    if let FallbackItem::Reasoning { summary_parts, .. } = slot {
+        summary_parts.insert(summary_index, text.to_string());
+    }
+}
+
+fn assistant_item_id(item: &AssistantItem) -> &str {
+    match item {
+        AssistantItem::Reasoning { id, .. }
+        | AssistantItem::Message { id, .. }
+        | AssistantItem::FunctionCall { id, .. } => id,
+    }
+}
+
+fn output_item_id_from_raw(item_raw: &RawValue) -> Option<String> {
+    serde_json::from_str::<Value>(item_raw.get())
+        .ok()
+        .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_string))
+}
+
+fn finalize_completed_items(state: &mut SseStreamState, data: &str) -> Result<(), LlmError> {
+    let Some(raw_items) = raw_response_output_items(data)? else {
+        append_fallback_items(state);
+        return Ok(());
+    };
+    for item_raw in raw_items {
+        let Some(item) = parse_output_item(item_raw.as_ref(), None)? else {
+            continue;
+        };
+        let item_id = assistant_item_id(&item).to_string();
+        if state.finalized_item_ids.insert(item_id.clone()) {
+            state.fallback_items.shift_remove(&item_id);
+            state.pending_events.push_back(LlmStreamEvent::ItemDone(item));
+        }
+    }
+    Ok(())
+}
+
+fn raw_response_output_items(data: &str) -> Result<Option<Vec<Box<RawValue>>>, LlmError> {
+    let event_map: IndexMap<String, Box<RawValue>> = serde_json::from_str(data).map_err(|e| {
+        LlmError::Stream(format!(
+            "response.completed event is not a raw JSON object map: {e}"
+        ))
+    })?;
+    let Some(response_raw) = event_map.get("response") else {
+        return Ok(None);
+    };
+    if response_raw.get().trim() == "null" {
+        return Ok(None);
+    }
+    let response_map: IndexMap<String, Box<RawValue>> =
+        serde_json::from_str(response_raw.get()).map_err(|e| {
+            LlmError::Stream(format!(
+                "response.completed response is not a raw JSON object map: {e}"
+            ))
+        })?;
+    let Some(output_raw) = response_map.get("output") else {
+        return Ok(None);
+    };
+    if output_raw.get().trim() == "null" {
+        return Ok(None);
+    }
+    let items: Vec<Box<RawValue>> = serde_json::from_str(output_raw.get()).map_err(|e| {
+        LlmError::Stream(format!(
+            "response.completed response.output is not a raw JSON array: {e}"
+        ))
+    })?;
+    Ok(Some(items))
+}
+
+fn append_fallback_items(state: &mut SseStreamState) {
+    let entries: Vec<(String, FallbackItem)> = state.fallback_items.drain(..).collect();
+    for (item_id, fallback) in entries {
+        if state.finalized_item_ids.contains(&item_id) {
+            continue;
+        }
+        let Some(item) = fallback.into_assistant_item(item_id.clone()) else {
+            continue;
+        };
+        state.finalized_item_ids.insert(item_id);
+        state.pending_events.push_back(LlmStreamEvent::ItemDone(item));
     }
 }
 
@@ -1106,5 +1510,49 @@ mod tests {
         assert_eq!(backoff_delay_ms(3, None), 800);
         assert_eq!(backoff_delay_ms(4, Some(25)), 25);
         assert!(backoff_delay_ms(10, None) <= MAX_BACKOFF_MS);
+    }
+
+    #[test]
+    fn extreme_retry_after_hints_are_preserved_but_sleep_delay_is_capped() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            HeaderValue::from_static("18446744073709551615"),
+        );
+        let parsed = parse_retry_after_ms(&headers);
+        assert_eq!(parsed, Some(u64::MAX));
+        assert_eq!(backoff_delay_ms(1, parsed), MAX_RETRY_AFTER_MS);
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "retry-after-ms",
+            HeaderValue::from_static("999999999999999999999999999999"),
+        );
+        let parsed = parse_retry_after_ms(&headers);
+        assert_eq!(parsed, Some(u64::MAX));
+        assert_eq!(backoff_delay_ms(2, parsed), MAX_RETRY_AFTER_MS);
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("3600"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(3_600_000));
+        assert_eq!(backoff_delay_ms(1, Some(3_600_000)), MAX_RETRY_AFTER_MS);
+    }
+
+    #[test]
+    fn client_config_debug_redacts_api_key() {
+        let cfg = ResponsesClientConfig {
+            upstream_base_url: "https://llmgw.byr.ink".to_string(),
+            bili_proxy_url: Some("http://127.0.0.1:8787".to_string()),
+            api_key: Some("sk-super-secret-key".to_string()),
+            max_retries: 3,
+            connect_timeout_ms: 15_000,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sk-super-secret-key"));
+        assert!(rendered.contains("[REDACTED]"));
+
+        let mut cfg_none = cfg.clone();
+        cfg_none.api_key = None;
+        assert!(format!("{cfg_none:?}").contains("api_key: None"));
     }
 }
