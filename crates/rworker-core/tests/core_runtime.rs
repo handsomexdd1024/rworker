@@ -2095,3 +2095,271 @@ async fn ask_user_and_update_plan_with_plan_mode_transition() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn local_config_context_window_precedence_live_reload_configure_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let config_path = dir.path().join("config.json");
+
+    let write_config = |kimi_ctx: u64, deepseek_ctx: u64| {
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&json!({
+                "options": {
+                    "models": [
+                        {
+                            "id": "kimi-k3.1-pro",
+                            "label": "Kimi K3.1 Pro",
+                            "contextWindowMaxTokens": kimi_ctx
+                        },
+                        {
+                            "id": "deepseek-v4.1-flash",
+                            "label": "DeepSeek V4.1 Flash",
+                            "contextWindowMaxTokens": deepseek_ctx
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_config(1_000_000, 512_000);
+
+    let factory = Arc::new(MockDriverFactory::new());
+    // Turn 1: upstream reports stale 128_000, configured 1_000_000 must win.
+    factory.push_events(msg_events("t1", "turn 1 ok", default_usage(20_000, 10_000, 100)));
+    // Turn 2: after live config edit to 2_000_000.
+    factory.push_events(msg_events("t2", "turn 2 ok", default_usage(25_000, 20_000, 150)));
+
+    let mut overrides = RuntimeOverrides::default();
+    overrides.config_file = Some(config_path.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let hub = RuntimeHub::with_options(
+        dir.path().join("transcripts"),
+        tx,
+        overrides,
+        factory,
+    )
+    .unwrap();
+    init_hub(&hub, &mut rx).await;
+
+    // 1. Open with stale Paseo providerOptions.models (256_000 / 128_000) + an extra fallback model.
+    let mut cfg = base_session_config(&cwd);
+    cfg.model = Some("kimi-k3.1-pro".to_string());
+    cfg.provider_options.insert(
+        "models".to_string(),
+        json!([
+            { "id": "kimi-k3.1-pro", "label": "Stale Kimi", "contextWindowMaxTokens": 256_000 },
+            { "id": "deepseek-v4.1-flash", "label": "Stale DeepSeek", "contextWindowMaxTokens": 128_000 },
+            { "id": "extra-only", "label": "Extra Only", "contextWindowMaxTokens": 64_000 }
+        ]),
+    );
+    hub.handle_request(IpcRequest::SessionOpen {
+        request_id: "open-1".to_string(),
+        session_id: "sess-ctx".to_string(),
+        config: cfg.clone(),
+        persistence: None,
+        history: HistoryReplayMode::Skip,
+    })
+    .await;
+    let open_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::SessionReady { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    let open_cfg = open_events
+        .iter()
+        .find_map(|ev| match ev {
+            IpcOutbound::Event {
+                payload: SessionEventPayload::SessionConfig { config },
+                ..
+            } => Some(config),
+            _ => None,
+        })
+        .expect("session.config on open");
+    assert_eq!(
+        open_cfg
+            .models
+            .iter()
+            .find(|m| m.id == "kimi-k3.1-pro")
+            .and_then(|m| m.context_window_max_tokens),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        open_cfg
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4.1-flash")
+            .and_then(|m| m.context_window_max_tokens),
+        Some(512_000)
+    );
+    assert_eq!(
+        open_cfg
+            .models
+            .iter()
+            .find(|m| m.id == "extra-only")
+            .and_then(|m| m.context_window_max_tokens),
+        Some(64_000)
+    );
+
+    // 2. Turn 1 reports configured 1_000_000 despite stale upstream usage (128_000).
+    hub.handle_request(IpcRequest::SessionPrompt {
+        session_id: "sess-ctx".to_string(),
+        client_message_id: "m1".to_string(),
+        input: IpcPromptInput::Message {
+            content: vec![IpcContentBlock::Text {
+                text: "hello".to_string(),
+            }],
+        },
+        clear_pending_permissions: false,
+    })
+    .await;
+    let t1_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::TurnState { state, .. },
+                ..
+            } if state == "completed"
+        )
+    })
+    .await;
+    let t1_usage = t1_events
+        .iter()
+        .find_map(|ev| match ev {
+            IpcOutbound::Event {
+                payload: SessionEventPayload::Usage { usage, .. },
+                ..
+            } => Some(usage),
+            _ => None,
+        })
+        .expect("turn 1 usage");
+    assert_eq!(t1_usage.context_window_max_tokens, Some(1_000_000));
+
+    // 3. Edit config.json on disk while session stays open -> Turn 2 refreshes live!
+    write_config(2_000_000, 512_000);
+    hub.handle_request(IpcRequest::SessionPrompt {
+        session_id: "sess-ctx".to_string(),
+        client_message_id: "m2".to_string(),
+        input: IpcPromptInput::Message {
+            content: vec![IpcContentBlock::Text {
+                text: "next".to_string(),
+            }],
+        },
+        clear_pending_permissions: false,
+    })
+    .await;
+    let t2_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::TurnState { state, .. },
+                ..
+            } if state == "completed"
+        )
+    })
+    .await;
+    assert!(t2_events.iter().any(|ev| matches!(
+        ev,
+        IpcOutbound::Event {
+            payload: SessionEventPayload::SessionConfig { config },
+            ..
+        } if config
+            .models
+            .iter()
+            .find(|m| m.id == "kimi-k3.1-pro")
+            .and_then(|m| m.context_window_max_tokens)
+            == Some(2_000_000)
+    )));
+    let t2_usage = t2_events
+        .iter()
+        .find_map(|ev| match ev {
+            IpcOutbound::Event {
+                payload: SessionEventPayload::Usage { usage, .. },
+                ..
+            } => Some(usage),
+            _ => None,
+        })
+        .expect("turn 2 usage");
+    assert_eq!(t2_usage.context_window_max_tokens, Some(2_000_000));
+
+    // 4. Switching model via session.configure immediately emits Usage with new model's window.
+    hub.handle_request(IpcRequest::SessionConfigure {
+        request_id: "cfg-1".to_string(),
+        session_id: "sess-ctx".to_string(),
+        changes: IpcConfigChanges {
+            model: NullablePatch::Set("deepseek-v4.1-flash".to_string()),
+            mode: NullablePatch::Unchanged,
+            thinking_option: NullablePatch::Unchanged,
+            provider_options: None,
+        },
+    })
+    .await;
+    let cfg_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::RequestCompleted { request_id } if request_id == "cfg-1"
+        )
+    })
+    .await;
+    assert!(cfg_events.iter().any(|ev| matches!(
+        ev,
+        IpcOutbound::Event {
+            payload: SessionEventPayload::Usage { usage, .. },
+            ..
+        } if usage.context_window_max_tokens == Some(512_000)
+    )));
+
+    // 5. Close, update config.json to 768_000, reopen with Replay -> replayed Usage has 768_000.
+    hub.handle_request(IpcRequest::SessionClose {
+        request_id: "close-1".to_string(),
+        session_id: "sess-ctx".to_string(),
+    })
+    .await;
+    let _ = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::RequestCompleted { request_id } if request_id == "close-1"
+        )
+    })
+    .await;
+
+    write_config(2_000_000, 768_000);
+    cfg.model = Some("deepseek-v4.1-flash".to_string());
+    hub.handle_request(IpcRequest::SessionOpen {
+        request_id: "open-2".to_string(),
+        session_id: "sess-ctx".to_string(),
+        config: cfg,
+        persistence: None,
+        history: HistoryReplayMode::Replay,
+    })
+    .await;
+    let replay_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::SessionReady { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(replay_events.iter().any(|ev| matches!(
+        ev,
+        IpcOutbound::Event {
+            payload: SessionEventPayload::Usage { usage, .. },
+            ..
+        } if usage.context_window_max_tokens == Some(768_000)
+            && usage.total_context_tokens == 25_000
+    )));
+
+    hub.shutdown().await;
+}

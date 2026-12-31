@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type {
   ProviderConfigChanges,
@@ -1524,5 +1527,79 @@ test("capabilities gate session.metrics events and session.opened capability lis
     assertValidProviderEvents(context.harness.events);
   } finally {
     await context.cleanup();
+  }
+});
+
+test("session.open does not overwrite local config models with stale providerOptions.models", async () => {
+  const configDir = await fs.mkdtemp(path.join(os.tmpdir(), "rworker-plugin-local-cfg-"));
+  const configPath = path.join(configDir, "config.json");
+  await fs.writeFile(
+    configPath,
+    JSON.stringify({
+      options: {
+        models: [
+          {
+            id: "byr/deepseek-v4.1-flash-coder",
+            label: "DeepSeek V4.1 Flash Coder",
+            contextWindowMaxTokens: 1000000,
+          },
+        ],
+      },
+    }),
+    "utf8",
+  );
+  const context = await connectMock({
+    env: { RWORKER_CONFIG: configPath },
+  });
+  try {
+    await context.connection.send({
+      type: "session.open",
+      requestId: "open-local-cfg",
+      sessionId: "s-local",
+      history: "skip",
+      config: {
+        cwd: "/repo",
+        env: {},
+        mcpServers: {},
+        settings: {},
+        persist: false,
+        providerOptions: {
+          models: [
+            {
+              id: "byr/deepseek-v4.1-flash-coder",
+              label: "Stale Paseo Copy",
+              contextWindowMaxTokens: 128000,
+            },
+            {
+              id: "byr/custom-only",
+              label: "Custom Only",
+              contextWindowMaxTokens: 512000,
+            },
+          ],
+        },
+      },
+    });
+    await context.harness.waitForEvent(
+      (event) => event.type === "session.ready" && event.sessionId === "s-local",
+      "session.ready local config",
+    );
+    const configEvent = context.harness.events.find(
+      (event): event is Extract<ProviderEvent, { type: "session.config" }> =>
+        event.type === "session.config" && event.sessionId === "s-local",
+    );
+    assert.ok(configEvent);
+    const coder = configEvent.config.models.find(
+      (model) => model.id === "byr/deepseek-v4.1-flash-coder",
+    );
+    assert.equal(coder?.contextWindowMaxTokens, 1000000);
+    assert.equal(coder?.label, "DeepSeek V4.1 Flash Coder");
+    const customOnly = configEvent.config.models.find(
+      (model) => model.id === "byr/custom-only",
+    );
+    assert.equal(customOnly?.contextWindowMaxTokens, 512000);
+    assertValidProviderEvents(context.harness.events);
+  } finally {
+    await context.cleanup();
+    await fs.rm(configDir, { recursive: true, force: true });
   }
 });

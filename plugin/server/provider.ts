@@ -138,6 +138,7 @@ export class RworkerConnection implements ProviderConnection {
   readonly version = PROVIDER_PROTOCOL_VERSION;
   readonly capabilities: readonly ProviderCapability[];
   private readonly bridge: RworkerBridge;
+  private readonly configPath: string;
   private readonly listeners = new Set<(event: ProviderEvent) => void>();
   private readonly pending = new Map<string, PendingRequest>();
   private readonly pendingOverlayUpdates = new Map<string, PendingOverlayUpdate>();
@@ -153,6 +154,7 @@ export class RworkerConnection implements ProviderConnection {
       RWROKER_PROVIDER_CAPABILITIES,
     );
     const launch = resolveLaunch(request.launch);
+    this.configPath = resolveRworkerConfigPath(launch.args, launch.env);
     this.bridge = new RworkerBridge({
       command: launch.command,
       args: launch.args,
@@ -238,7 +240,16 @@ export class RworkerConnection implements ProviderConnection {
         if (mapping.models === null) {
           this.modelsOverlay.delete(input.sessionId);
         } else {
-          this.modelsOverlay.set(input.sessionId, mapping.models);
+          const localModelIds = await readLocalConfigModelIds(this.configPath);
+          const filtered =
+            localModelIds.size > 0
+              ? mapping.models.filter((model) => !localModelIds.has(model.id))
+              : mapping.models;
+          if (filtered.length > 0) {
+            this.modelsOverlay.set(input.sessionId, filtered);
+          } else {
+            this.modelsOverlay.delete(input.sessionId);
+          }
         }
         await this.sendPending(mapping.frame, input.requestId, {
           kind: "open",
@@ -731,6 +742,42 @@ type ConfigFileFingerprint =
   | { path: string; state: "present"; digest: string }
   | { path: string; state: "missing" }
   | { path: string; state: "error"; code: string };
+
+async function readLocalConfigModelIds(configPath: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  try {
+    const raw = await fs.readFile(configPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return ids;
+    }
+    const options = isRecord(parsed.options) ? parsed.options : undefined;
+    const modelsRaw = options?.models ?? parsed.models;
+    if (Array.isArray(modelsRaw) && modelsRaw.length > 0) {
+      for (const entry of modelsRaw) {
+        if (typeof entry === "string") {
+          const id = entry.trim();
+          if (id.length > 0) ids.add(id);
+        } else if (isRecord(entry) && typeof entry.id === "string") {
+          const id = entry.id.trim();
+          if (id.length > 0) ids.add(id);
+        }
+      }
+      return ids;
+    }
+    if (Array.isArray(parsed.shownModels)) {
+      for (const entry of parsed.shownModels) {
+        if (typeof entry === "string") {
+          const id = entry.trim();
+          if (id.length > 0) ids.add(id);
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable local config falls back cleanly to session models overlay.
+  }
+  return ids;
+}
 
 async function fingerprintConfigFile(configPath: string): Promise<ConfigFileFingerprint> {
   try {

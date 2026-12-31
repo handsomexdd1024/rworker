@@ -439,7 +439,17 @@ impl SessionHandle {
         capabilities: &[String],
         replay: bool,
     ) {
-        let (persistence, title, cwd, config_state, commands, history_snapshot, metas_snapshot, emit_metrics) = {
+        let (
+            persistence,
+            title,
+            cwd,
+            config_state,
+            commands,
+            history_snapshot,
+            metas_snapshot,
+            emit_metrics,
+            ctx_max,
+        ) = {
             let st = self.core.lock().await;
             let persistence = if st.settings.persist {
                 Some(IpcPersistence {
@@ -470,6 +480,7 @@ impl SessionHandle {
                 hist,
                 metas,
                 st.emit_metrics,
+                st.settings.context_window_max_tokens(),
             )
         };
         let active_turn_id = self
@@ -500,6 +511,14 @@ impl SessionHandle {
                 active_turn_id.as_deref(),
                 emit_metrics,
             );
+            if let Some((turn_id, mut usage)) =
+                latest_recorded_usage(&history_snapshot, &metas_snapshot)
+            {
+                if let Some(configured_max) = ctx_max {
+                    usage.context_window_max_tokens = Some(configured_max);
+                }
+                (self.emit)(SessionEventPayload::Usage { turn_id, usage });
+            }
         }
 
         (self.emit)(SessionEventPayload::SessionReady {
@@ -513,15 +532,31 @@ impl SessionHandle {
         changes: &IpcConfigChanges,
         extra_defaults: &[IpcModel],
     ) -> Result<(), RworkerError> {
-        let config_state = {
+        let (config_state, updated_usage) = {
             let mut st = self.core.lock().await;
+            let prev_model = st.settings.model.clone();
+            let prev_ctx_max = st.settings.context_window_max_tokens();
             st.settings
                 .apply_changes(changes, &self.overrides, extra_defaults)?;
-            st.settings.to_ipc_state()
+            let next_ctx_max = st.settings.context_window_max_tokens();
+            let usage_update = if next_ctx_max != prev_ctx_max || st.settings.model != prev_model {
+                latest_recorded_usage(&st.history, &st.metas).map(|(turn_id, mut usage)| {
+                    if let Some(configured_max) = next_ctx_max {
+                        usage.context_window_max_tokens = Some(configured_max);
+                    }
+                    (turn_id, usage)
+                })
+            } else {
+                None
+            };
+            (st.settings.to_ipc_state(), usage_update)
         };
         (self.emit)(SessionEventPayload::SessionConfig {
             config: config_state,
         });
+        if let Some((turn_id, usage)) = updated_usage {
+            (self.emit)(SessionEventPayload::Usage { turn_id, usage });
+        }
         Ok(())
     }
 
@@ -1019,8 +1054,26 @@ impl SessionHandle {
                 break;
             }
 
-            let (req, driver, cwd, env, mode, tool_policy, builtin, mcp, spill, emit_metrics, ctx_max) = {
-                let st = self.core.lock().await;
+            let (
+                req,
+                driver,
+                cwd,
+                env,
+                mode,
+                tool_policy,
+                builtin,
+                mcp,
+                spill,
+                emit_metrics,
+                ctx_max,
+                refreshed_config,
+            ) = {
+                let mut st = self.core.lock().await;
+                let refreshed_config = if st.settings.refresh_from_config(&self.overrides) {
+                    Some(st.settings.to_ipc_state())
+                } else {
+                    None
+                };
                 let Some(mcp) = st.mcp.clone() else {
                     was_canceled = true;
                     break;
@@ -1062,8 +1115,15 @@ impl SessionHandle {
                     spill,
                     st.emit_metrics,
                     st.settings.context_window_max_tokens(),
+                    refreshed_config,
                 )
             };
+
+            if let Some(config_state) = refreshed_config {
+                (self.emit)(SessionEventPayload::SessionConfig {
+                    config: config_state,
+                });
+            }
 
             let mut stream = tokio::select! {
                 biased;
@@ -1199,8 +1259,8 @@ impl SessionHandle {
                         items.push(item);
                     }
                     Ok(LlmStreamEvent::Completed { mut usage, .. }) => {
-                        if usage.context_window_max_tokens.is_none() {
-                            usage.context_window_max_tokens = ctx_max;
+                        if let Some(configured_max) = ctx_max {
+                            usage.context_window_max_tokens = Some(configured_max);
                         }
                         usage_this_step = Some(usage);
                     }
@@ -1538,6 +1598,33 @@ fn user_parts_to_display_text(parts: &[UserContentPart]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn latest_recorded_usage(
+    history: &[TurnEntry],
+    metas: &[TranscriptRecord],
+) -> Option<(Option<String>, NormalizedUsage)> {
+    for meta in metas.iter().rev() {
+        if let TranscriptRecord::TurnMeta {
+            turn_id,
+            usage: Some(usage),
+            ..
+        } = meta
+        {
+            return Some((Some(turn_id.clone()), usage.clone()));
+        }
+    }
+    for entry in history.iter().rev() {
+        if let TurnEntry::Assistant {
+            turn_id,
+            usage: Some(usage),
+            ..
+        } = entry
+        {
+            return Some((Some(turn_id.clone()), usage.clone()));
+        }
+    }
+    None
 }
 
 /// Replays persisted conversation history and completed turn metadata as IPC events.

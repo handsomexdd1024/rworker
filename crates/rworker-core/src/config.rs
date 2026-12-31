@@ -604,6 +604,44 @@ pub fn merge_models(base: &[IpcModel], overlay: &[IpcModel]) -> Vec<IpcModel> {
     result
 }
 
+/// Merges `primary` and `fallback` model lists, keeping `primary` entries in place
+/// whenever IDs collide and appending non-colliding `fallback` entries.
+pub fn merge_models_prefer_primary(primary: &[IpcModel], fallback: &[IpcModel]) -> Vec<IpcModel> {
+    if primary.is_empty() {
+        return fallback.to_vec();
+    }
+    if fallback.is_empty() {
+        return primary.to_vec();
+    }
+    let mut result = Vec::with_capacity(primary.len() + fallback.len());
+    let mut seen = std::collections::HashSet::with_capacity(primary.len());
+    for model in primary {
+        if seen.insert(model.id.as_str()) {
+            result.push(model.clone());
+        }
+    }
+    for model in fallback {
+        if seen.insert(model.id.as_str()) {
+            result.push(model.clone());
+        }
+    }
+    result
+}
+
+fn resolve_session_models(
+    config_models: &[IpcModel],
+    extra_defaults: &[IpcModel],
+    session_open_models: &[IpcModel],
+    explicit_override: Option<&[IpcModel]>,
+) -> Vec<IpcModel> {
+    let with_open = merge_models(extra_defaults, session_open_models);
+    let base = merge_models_prefer_primary(config_models, &with_open);
+    match explicit_override {
+        Some(ov) => merge_models(&base, ov),
+        None => base,
+    }
+}
+
 fn config_path_error(path: &Path, message: impl std::fmt::Display) -> RworkerError {
     RworkerError::Config(format!(
         "rworker config file '{}': {message}",
@@ -849,6 +887,9 @@ pub struct SessionSettings {
     pub title: Option<String>,
     pub persist: bool,
     pub endpoint: ResolvedEndpointConfig,
+    extra_default_models: Vec<IpcModel>,
+    session_open_models: Vec<IpcModel>,
+    explicit_models_override: Option<Vec<IpcModel>>,
 }
 
 impl SessionSettings {
@@ -870,16 +911,18 @@ impl SessionSettings {
         let config = load_config_for_overrides(overrides)?;
         let effective_options =
             merge_provider_options_with_config(&cfg.provider_options, config.as_ref());
-        let base_models = config
+        let config_models = config
             .as_ref()
             .map(|config| config.models.clone())
             .unwrap_or_default();
-        let base_models = merge_models(&base_models, extra_defaults);
-        let overlay = extract_provider_models_overlay(&effective_options)?;
-        let models = match overlay {
-            Some(ref ov) => merge_models(&base_models, ov),
-            None => base_models,
-        };
+        let session_open_models =
+            extract_provider_models_overlay(&cfg.provider_options)?.unwrap_or_default();
+        let models = resolve_session_models(
+            &config_models,
+            extra_defaults,
+            &session_open_models,
+            None,
+        );
 
         let model = non_empty(cfg.model.as_deref())
             .or_else(|| non_empty(fallback_model))
@@ -942,6 +985,9 @@ impl SessionSettings {
             title,
             persist: cfg.persist,
             endpoint,
+            extra_default_models: extra_defaults.to_vec(),
+            session_open_models,
+            explicit_models_override: None,
         })
     }
 
@@ -953,12 +999,13 @@ impl SessionSettings {
         extra_defaults: &[IpcModel],
     ) -> Result<(), RworkerError> {
         let config = load_config_for_overrides(overrides)?;
-        let base_models = config
+        let config_models = config
             .as_ref()
             .map(|config| config.models.clone())
             .unwrap_or_default();
-        let base_models = merge_models(&base_models, extra_defaults);
         let mut next_opts = self.provider_options.clone();
+        let mut next_open_models = self.session_open_models.clone();
+        let mut next_explicit_override = self.explicit_models_override.clone();
         if let Some(patch_opts) = &changes.provider_options {
             for (k, v) in patch_opts {
                 if matches!(
@@ -969,6 +1016,18 @@ impl SessionSettings {
                     return Err(RworkerError::Config(format!(
                         "option '{k}' can only be set on session.open"
                     )));
+                }
+                if k == "models" {
+                    if v.is_null() {
+                        next_opts.remove(k);
+                        next_open_models.clear();
+                        next_explicit_override = None;
+                    } else {
+                        let parsed = parse_models_value(v)?;
+                        next_opts.insert(k.clone(), v.clone());
+                        next_explicit_override = Some(parsed);
+                    }
+                    continue;
                 }
                 if v.is_null() {
                     if let Some(default_val) = config
@@ -985,11 +1044,12 @@ impl SessionSettings {
                 }
             }
         }
-        let overlay = extract_provider_models_overlay(&next_opts)?;
-        let next_models = match overlay {
-            Some(ref ov) => merge_models(&base_models, ov),
-            None => base_models,
-        };
+        let next_models = resolve_session_models(
+            &config_models,
+            extra_defaults,
+            &next_open_models,
+            next_explicit_override.as_deref(),
+        );
         let next_model = match &changes.model {
             NullablePatch::Unchanged => self.model.clone(),
             NullablePatch::Reset => match &config {
@@ -1061,7 +1121,57 @@ impl SessionSettings {
         self.models = next_models;
         self.thinking_options = next_thinking_options;
         self.endpoint = next_endpoint;
+        self.extra_default_models = extra_defaults.to_vec();
+        self.session_open_models = next_open_models;
+        self.explicit_models_override = next_explicit_override;
         Ok(())
+    }
+
+    /// Re-reads the local rworker config file (if configured) and refreshes
+    /// model metadata such as `contextWindowMaxTokens` on a live session.
+    ///
+    /// Returns `true` if `self.models` or `self.thinking_options` changed.
+    pub fn refresh_from_config(&mut self, overrides: &RuntimeOverrides) -> bool {
+        let config = match load_config_for_overrides(overrides) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => return false,
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring unreadable rworker config during live refresh");
+                return false;
+            }
+        };
+        let next_models = resolve_session_models(
+            &config.models,
+            &self.extra_default_models,
+            &self.session_open_models,
+            self.explicit_models_override.as_deref(),
+        );
+        let selected_default_thinking = next_models
+            .iter()
+            .find(|m| m.id == self.model)
+            .and_then(|m| m.default_thinking_option_id.clone());
+        let next_thinking_options = next_models
+            .iter()
+            .find(|m| m.id == self.model)
+            .and_then(|m| m.thinking_options.clone())
+            .unwrap_or_else(default_thinking_options);
+        if next_models == self.models && next_thinking_options == self.thinking_options {
+            return false;
+        }
+        self.models = next_models;
+        self.thinking_options = next_thinking_options;
+        if !self
+            .thinking_options
+            .iter()
+            .any(|opt| opt.id == self.thinking_option)
+        {
+            let fallback = selected_default_thinking
+                .filter(|id| self.thinking_options.iter().any(|opt| opt.id == *id))
+                .or_else(|| pick_default_thinking_option_id(&self.thinking_options))
+                .unwrap_or_else(|| DEFAULT_THINKING_OPTION_ID.to_string());
+            self.thinking_option = fallback;
+        }
+        true
     }
 
     /// Returns a redacted `IpcConfigState` safe to emit over IPC.
