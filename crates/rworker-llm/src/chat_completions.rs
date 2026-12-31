@@ -717,7 +717,7 @@ struct ChatRequestBody<'a> {
 impl Serialize for ChatRequestBody<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let effort = effective_reasoning_effort(self.req);
-        let entries = if effort.is_some() { 8 } else { 7 };
+        let entries = if effort.is_some() { 6 } else { 5 };
         let mut map = serializer.serialize_map(Some(entries))?;
         map.serialize_entry("model", &self.req.model)?;
         map.serialize_entry("messages", &ChatMessages(self.req))?;
@@ -729,8 +729,6 @@ impl Serialize for ChatRequestBody<'_> {
                 include_usage: true,
             },
         )?;
-        map.serialize_entry("store", &false)?;
-        map.serialize_entry("prompt_cache_key", &self.req.session_id)?;
         if let Some(effort) = effort {
             map.serialize_entry("reasoning_effort", effort)?;
         }

@@ -538,9 +538,9 @@ async fn chat_request_streaming_tools_usage_and_multi_turn_replay() {
     let body1: Value = serde_json::from_slice(&first.body).expect("round 1 request JSON");
     assert_eq!(body1["model"], MODEL);
     assert_eq!(body1["stream"], true);
-    assert_eq!(body1["store"], false);
+    assert!(body1.get("store").is_none());
     assert_eq!(body1["stream_options"], json!({"include_usage": true}));
-    assert_eq!(body1["prompt_cache_key"], SESSION_ID);
+    assert!(body1.get("prompt_cache_key").is_none());
     assert_eq!(body1["reasoning_effort"], "high");
     assert!(body1.get("instructions").is_none());
     assert!(body1.get("include").is_none());
