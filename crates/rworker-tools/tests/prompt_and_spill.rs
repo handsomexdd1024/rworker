@@ -249,10 +249,10 @@ fn frozen_prompt_has_fixed_order_and_no_dynamic_data() {
         .find("# Skills (.agents/skills index)")
         .expect("skills heading");
     let pos_alpha = prompt
-        .find("- alpha-skill: Alpha does first things")
+        .find("- alpha-skill: Alpha does first things (.agents/skills/alpha/SKILL.md)")
         .expect("alpha skill");
     let pos_zeta = prompt
-        .find("- zeta-skill: Zeta does last things")
+        .find("- zeta-skill: Zeta does last things (.agents/skills/zeta/SKILL.md)")
         .expect("zeta skill");
     let pos_system = prompt
         .find("USER_SYSTEM_PROMPT_SECTION")
@@ -472,7 +472,9 @@ async fn truncate_handles_spill_write_failure_gracefully() {
     assert!(out.content.ends_with(&"é".repeat(50)));
     assert!(!out.content.contains('\u{FFFD}'));
     assert!(out.content.contains("output truncated"));
-    // The marker mentions the intended path even if writing failed.
+    // The marker reports the failure rather than falsely claiming the file was saved.
+    assert!(out.content.contains("failed to save full output"));
+    assert!(!out.content.contains("full output saved to"));
     assert!(out.content.contains("blocked"));
 }
 

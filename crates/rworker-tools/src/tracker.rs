@@ -87,6 +87,17 @@ impl FileReadTracker {
 
     /// Verifies that a path was read and has not changed on disk since then.
     pub fn verify_unchanged(&self, p: &Path) -> Result<(), DirtyWriteError> {
+        let actual = fingerprint_from_path(p).ok();
+        self.verify_unchanged_with_fingerprint(p, actual)
+    }
+
+    /// Verifies that a path was read and matches the already-computed fingerprint
+    /// (or `None` when the file no longer exists on disk).
+    pub fn verify_unchanged_with_fingerprint(
+        &self,
+        p: &Path,
+        actual: Option<FileFingerprint>,
+    ) -> Result<(), DirtyWriteError> {
         let expected = {
             let map = self.entries.read().unwrap_or_else(|e| e.into_inner());
             map.get(p).copied()
@@ -94,7 +105,6 @@ impl FileReadTracker {
         let Some(expected) = expected else {
             return Err(DirtyWriteError::Unread(p.to_path_buf()));
         };
-        let actual = fingerprint_from_path(p).ok();
         if actual != Some(expected) {
             return Err(DirtyWriteError::ModifiedExternally {
                 path: p.to_path_buf(),
@@ -103,6 +113,19 @@ impl FileReadTracker {
             });
         }
         Ok(())
+    }
+
+    /// Verifies that a path was read and matches `bytes` + `metadata` without
+    /// performing any blocking disk I/O.
+    pub fn verify_unchanged_from_bytes(
+        &self,
+        p: &Path,
+        bytes: &[u8],
+        metadata: &std::fs::Metadata,
+    ) -> Result<FileFingerprint, DirtyWriteError> {
+        let actual = FileFingerprint::from_bytes_metadata(bytes, metadata);
+        self.verify_unchanged_with_fingerprint(p, Some(actual))?;
+        Ok(actual)
     }
 
     /// Returns whether a path has a recorded fingerprint.

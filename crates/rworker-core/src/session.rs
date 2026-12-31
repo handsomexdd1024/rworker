@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use rworker_llm::{
-    ChatCompletionsDriver, LlmDriver, LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig,
-    ResponsesDriver,
+    AnthropicMessagesClientConfig, AnthropicMessagesDriver, ChatCompletionsDriver, LlmDriver,
+    LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig, ResponsesDriver,
 };
 use rworker_mcp::McpManager;
 use rworker_tools::{resolve_skill_command, BuiltInToolRegistry, SkillMeta};
@@ -45,7 +45,7 @@ pub trait LlmDriverFactory: Send + Sync {
     ) -> Arc<dyn LlmDriver>;
 }
 
-/// Default factory constructing the selected OpenAI protocol driver over shared HTTP pools.
+/// Default factory constructing the selected protocol driver over shared HTTP pools.
 #[derive(Debug, Default)]
 pub struct ResponsesDriverFactory;
 
@@ -71,6 +71,21 @@ impl LlmDriverFactory for ResponsesDriverFactory {
             ApiProtocol::Responses => Arc::new(ResponsesDriver::new(lo.clone(), ext.clone(), cfg)),
             ApiProtocol::ChatCompletions => {
                 Arc::new(ChatCompletionsDriver::new(lo.clone(), ext.clone(), cfg))
+            }
+            ApiProtocol::AnthropicMessages => {
+                let anthropic_cfg = AnthropicMessagesClientConfig {
+                    upstream_base_url: endpoint.upstream_base_url.clone(),
+                    bili_proxy_url: endpoint.bili_proxy_url.clone(),
+                    api_key: endpoint.api_key.clone(),
+                    max_retries: overrides.max_retries.unwrap_or(3),
+                    connect_timeout_ms: overrides.connect_timeout_ms.unwrap_or(15_000),
+                    max_tokens: endpoint.max_tokens,
+                };
+                Arc::new(AnthropicMessagesDriver::new(
+                    lo.clone(),
+                    ext.clone(),
+                    anthropic_cfg,
+                ))
             }
         }
     }
@@ -1018,6 +1033,7 @@ impl SessionHandle {
                     history: st.history.clone(),
                     tools_raw: st.frozen_tools_raw.clone(),
                     reasoning_effort: st.settings.effective_reasoning_effort(),
+                    thinking_budget: st.settings.effective_thinking_budget(),
                 };
                 let driver = self.driver_factory.build(
                     &st.settings.endpoint,

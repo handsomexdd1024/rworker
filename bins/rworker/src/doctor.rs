@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rworker_core::{resolve_endpoint_config, RuntimeOverrides};
-use rworker_wire::{default_transcripts_dir, resolve_api_endpoint, ApiProtocol};
+use rworker_wire::{default_config_file, default_transcripts_dir, resolve_api_endpoint, ApiProtocol};
 use serde_json::json;
 
 use crate::DoctorArgs;
@@ -23,7 +23,7 @@ fn env_present(key: &str) -> bool {
 fn env_redacted_value(key: &str, secret: bool) -> String {
     if secret {
         if env_present(key) {
-            "[SET]".to_string()
+            "[REDACTED]".to_string()
         } else {
             "[UNSET]".to_string()
         }
@@ -45,10 +45,12 @@ fn write_stdout_ignoring_broken_pipe(bytes: &[u8]) -> Result<()> {
 }
 
 pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
+    let config_file = args.config.unwrap_or_else(default_config_file);
     let overrides = RuntimeOverrides {
         upstream_base_url: args.upstream,
         bili_proxy_url: args.bili,
         api_protocol: args.api_protocol,
+        config_file: Some(config_file.clone()),
         ..RuntimeOverrides::default()
     };
 
@@ -97,12 +99,15 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
 
     let env_report = json!({
         "RWORKER_UPSTREAM_URL": env_redacted_value("RWORKER_UPSTREAM_URL", false),
+        "ANTHROPIC_BASE_URL": env_redacted_value("ANTHROPIC_BASE_URL", false),
         "OPENAI_BASE_URL": env_redacted_value("OPENAI_BASE_URL", false),
         "RWORKER_API_PROTOCOL": env_redacted_value("RWORKER_API_PROTOCOL", false),
         "BILLION_CONTEXT_ATTACH": env_redacted_value("BILLION_CONTEXT_ATTACH", false),
         "RWORKER_MODELS": env_redacted_value("RWORKER_MODELS", false),
+        "RWORKER_CONFIG": env_redacted_value("RWORKER_CONFIG", false),
         "RWORKER_TRANSCRIPTS_DIR": env_redacted_value("RWORKER_TRANSCRIPTS_DIR", false),
         "RWORKER_API_KEY": env_redacted_value("RWORKER_API_KEY", true),
+        "ANTHROPIC_API_KEY": env_redacted_value("ANTHROPIC_API_KEY", true),
         "OPENAI_API_KEY": env_redacted_value("OPENAI_API_KEY", true),
     });
 
@@ -119,6 +124,8 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
                 None
             },
             "apiKeyConfigured": endpoint.api_key.is_some(),
+            "configFile": config_file.display().to_string(),
+            "configFileExists": config_file.exists(),
             "transcriptsDir": transcripts_dir.display().to_string(),
             "transcriptsDirExists": transcripts_dir.exists(),
             "biliStats": {
@@ -149,6 +156,16 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
                 "yes"
             } else {
                 "no"
+            }
+        );
+        let _ = writeln!(
+            buf,
+            "  config_file:        {} ({})",
+            config_file.display(),
+            if config_file.exists() {
+                "exists"
+            } else {
+                "not found"
             }
         );
         let _ = writeln!(

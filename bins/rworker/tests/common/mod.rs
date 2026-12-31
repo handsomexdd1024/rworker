@@ -257,6 +257,108 @@ pub fn sse_message(
     ]
 }
 
+pub fn sse_anthropic_message(
+    response_id: &str,
+    text: &str,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+) -> Vec<String> {
+    let uncached = input_tokens.saturating_sub(cache_read_tokens);
+    vec![
+        sse_event(&json!({
+            "type": "message_start",
+            "message": {
+                "id": response_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": {
+                    "input_tokens": uncached,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cache_read_tokens,
+                    "output_tokens": 1
+                }
+            }
+        })),
+        sse_event(&json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        })),
+        sse_event(&json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": text }
+        })),
+        sse_event(&json!({
+            "type": "content_block_stop",
+            "index": 0
+        })),
+        sse_event(&json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+            "usage": { "output_tokens": output_tokens }
+        })),
+        sse_event(&json!({ "type": "message_stop" })),
+    ]
+}
+
+pub fn sse_anthropic_tool_use(
+    response_id: &str,
+    call_id: &str,
+    name: &str,
+    args_json: &Value,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+) -> Vec<String> {
+    let args_str = serde_json::to_string(args_json).expect("encode Anthropic tool arguments");
+    let uncached = input_tokens.saturating_sub(cache_read_tokens);
+    vec![
+        sse_event(&json!({
+            "type": "message_start",
+            "message": {
+                "id": response_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": {
+                    "input_tokens": uncached,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cache_read_tokens,
+                    "output_tokens": 1
+                }
+            }
+        })),
+        sse_event(&json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": call_id,
+                "name": name,
+                "input": {}
+            }
+        })),
+        sse_event(&json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": args_str }
+        })),
+        sse_event(&json!({
+            "type": "content_block_stop",
+            "index": 0
+        })),
+        sse_event(&json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "tool_use", "stop_sequence": null },
+            "usage": { "output_tokens": output_tokens }
+        })),
+        sse_event(&json!({ "type": "message_stop" })),
+    ]
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }

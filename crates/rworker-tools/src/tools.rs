@@ -9,20 +9,26 @@ use std::time::Instant;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{sinks::Lossy, SearcherBuilder};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
 use rworker_wire::{
     IpcToolCallDetail, ToolCall, ToolCategory, ToolDefinition, ToolExecutionContext,
     ToolExecutionResult,
 };
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::shell::{run_shell_command, DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS};
 use crate::spill::{count_lines, truncate_and_spill};
-use crate::tracker::{fingerprint_from_path, FileFingerprint, FileReadTracker};
+use crate::tracker::{fingerprint_from_path, DirtyWriteError, FileFingerprint, FileReadTracker};
 
 const GREP_DEFAULT_LIMIT: usize = 500;
 const GLOB_DEFAULT_LIMIT: usize = 1000;
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_READ_LINE_CHARS: usize = 4_000;
+const MAX_GREP_LINE_CHARS: usize = 2_000;
+const MAX_GREP_CONTEXT_LINES: usize = 20;
+const MAX_LCS_CELLS: usize = 2_000_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -84,6 +90,8 @@ impl BuiltInToolRegistry {
                         input: Value::Null,
                         output: json!(message),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
@@ -104,6 +112,8 @@ impl BuiltInToolRegistry {
                         input: args,
                         output: json!(message),
                     },
+                    truncated: false,
+                    spill_path: None,
                 }
             }
         };
@@ -112,6 +122,11 @@ impl BuiltInToolRegistry {
             truncate_and_spill(&result.output, &ctx.session_id, &call.call_id, &ctx.spill).await;
         if truncated.truncated {
             result.output = truncated.content.clone();
+            result.truncated = true;
+            result.spill_path = truncated
+                .spill_path
+                .as_ref()
+                .map(|p| p.display().to_string());
         }
         bound_detail_content(
             &mut result.detail,
@@ -162,9 +177,48 @@ impl BuiltInToolRegistry {
                         offset: Some(offset),
                         limit: Some(limit),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
+        if metadata.is_dir() {
+            let message = format!(
+                "Unable to read `{file_path}`: path is a directory; use `glob` or `grep` to inspect directories"
+            );
+            return ToolExecutionResult {
+                output: message,
+                is_error: true,
+                detail: IpcToolCallDetail::Read {
+                    file_path,
+                    content: None,
+                    offset: Some(offset),
+                    limit: Some(limit),
+                },
+                truncated: false,
+                spill_path: None,
+            };
+        }
+        if metadata.len() > MAX_READ_FILE_BYTES {
+            let message = format!(
+                "Refusing to read `{file_path}`: file size ({} bytes) exceeds {} byte limit; use `bash` or `grep` to inspect large files",
+                metadata.len(),
+                MAX_READ_FILE_BYTES
+            );
+            return ToolExecutionResult {
+                output: message,
+                is_error: true,
+                detail: IpcToolCallDetail::Read {
+                    file_path,
+                    content: None,
+                    offset: Some(offset),
+                    limit: Some(limit),
+                },
+                truncated: false,
+                spill_path: None,
+            };
+        }
+
         let bytes = match tokio::fs::read(&abs).await {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -178,6 +232,8 @@ impl BuiltInToolRegistry {
                         offset: Some(offset),
                         limit: Some(limit),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
@@ -194,6 +250,8 @@ impl BuiltInToolRegistry {
                     offset: Some(offset),
                     limit: Some(limit),
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
@@ -217,7 +275,20 @@ impl BuiltInToolRegistry {
         } else {
             let mut out = String::new();
             for (idx, line) in lines[start..end].iter().enumerate() {
-                out.push_str(&format!("{}\t{}\n", start + idx + 1, line));
+                let displayed = truncate_display_line(line, MAX_READ_LINE_CHARS);
+                out.push_str(&format!("{}\t{}\n", start + idx + 1, displayed));
+            }
+            if end < total_lines {
+                let remaining = total_lines - end;
+                out.push_str(&format!(
+                    "... (showing lines {}-{} of {}; {} {} remaining; pass offset={} to continue)\n",
+                    start + 1,
+                    end,
+                    total_lines,
+                    remaining,
+                    if remaining == 1 { "line" } else { "lines" },
+                    end + 1
+                ));
             }
             out
         };
@@ -231,6 +302,8 @@ impl BuiltInToolRegistry {
                 offset: Some(offset),
                 limit: Some(limit),
             },
+            truncated: false,
+            spill_path: None,
         }
     }
 
@@ -252,9 +325,24 @@ impl BuiltInToolRegistry {
         let cwd = normalize_path(&ctx.cwd);
         let abs = resolve_path(&cwd, &file_path);
 
-        let exists = tokio::fs::metadata(&abs).await.is_ok();
-        if exists || self.tracker.has_read(&abs) {
-            if let Err(err) = self.tracker.verify_unchanged(&abs) {
+        let existing_meta = tokio::fs::metadata(&abs).await.ok();
+        let permissions = existing_meta.as_ref().map(|meta| meta.permissions());
+        if let Some(meta) = &existing_meta {
+            if meta.is_dir() {
+                let message = format!("Unable to write `{file_path}`: path is a directory");
+                return ToolExecutionResult {
+                    output: message,
+                    is_error: true,
+                    detail: IpcToolCallDetail::Write {
+                        file_path,
+                        content: None,
+                    },
+                    truncated: false,
+                    spill_path: None,
+                };
+            }
+            if !self.tracker.has_read(&abs) {
+                let err = DirtyWriteError::Unread(abs.clone());
                 let message = format!("Dirty write blocked for `{file_path}`: {err}");
                 return ToolExecutionResult {
                     output: message,
@@ -263,6 +351,39 @@ impl BuiltInToolRegistry {
                         file_path,
                         content: None,
                     },
+                    truncated: false,
+                    spill_path: None,
+                };
+            }
+            let current_fp = tokio::fs::read(&abs)
+                .await
+                .ok()
+                .map(|bytes| FileFingerprint::from_bytes_metadata(&bytes, meta));
+            if let Err(err) = self.tracker.verify_unchanged_with_fingerprint(&abs, current_fp) {
+                let message = format!("Dirty write blocked for `{file_path}`: {err}");
+                return ToolExecutionResult {
+                    output: message,
+                    is_error: true,
+                    detail: IpcToolCallDetail::Write {
+                        file_path,
+                        content: None,
+                    },
+                    truncated: false,
+                    spill_path: None,
+                };
+            }
+        } else if self.tracker.has_read(&abs) {
+            if let Err(err) = self.tracker.verify_unchanged_with_fingerprint(&abs, None) {
+                let message = format!("Dirty write blocked for `{file_path}`: {err}");
+                return ToolExecutionResult {
+                    output: message,
+                    is_error: true,
+                    detail: IpcToolCallDetail::Write {
+                        file_path,
+                        content: None,
+                    },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         }
@@ -277,11 +398,13 @@ impl BuiltInToolRegistry {
                         file_path,
                         content: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         }
 
-        if let Err(err) = tokio::fs::write(&abs, content.as_bytes()).await {
+        if let Err(err) = atomic_replace(&abs, content.as_bytes(), permissions).await {
             let message = format!("Unable to write `{file_path}`: {err}");
             return ToolExecutionResult {
                 output: message,
@@ -290,10 +413,12 @@ impl BuiltInToolRegistry {
                     file_path,
                     content: None,
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
-        match std::fs::metadata(&abs) {
+        match tokio::fs::metadata(&abs).await {
             Ok(meta) => {
                 let fingerprint = FileFingerprint::from_bytes_metadata(content.as_bytes(), &meta);
                 self.tracker.record(abs.clone(), fingerprint);
@@ -308,6 +433,8 @@ impl BuiltInToolRegistry {
                         file_path,
                         content: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         }
@@ -322,6 +449,8 @@ impl BuiltInToolRegistry {
                 file_path,
                 content: Some(content),
             },
+            truncated: false,
+            spill_path: None,
         }
     }
 
@@ -358,14 +487,49 @@ impl BuiltInToolRegistry {
                     new_string: Some(new_string),
                     unified_diff: None,
                 },
+                truncated: false,
+                spill_path: None,
+            };
+        }
+        if old_string == new_string {
+            return ToolExecutionResult {
+                output: "edit failed: `old_string` and `new_string` are identical (no-op)"
+                    .to_string(),
+                is_error: true,
+                detail: IpcToolCallDetail::Edit {
+                    file_path,
+                    old_string: Some(old_string),
+                    new_string: Some(new_string),
+                    unified_diff: None,
+                },
+                truncated: false,
+                spill_path: None,
             };
         }
 
         let cwd = normalize_path(&ctx.cwd);
         let abs = resolve_path(&cwd, &file_path);
 
-        if tokio::fs::metadata(&abs).await.is_err() {
-            let message = format!("Unable to edit `{file_path}`: file does not exist");
+        let metadata = match tokio::fs::metadata(&abs).await {
+            Ok(meta) => meta,
+            Err(_) => {
+                let message = format!("Unable to edit `{file_path}`: file does not exist");
+                return ToolExecutionResult {
+                    output: message,
+                    is_error: true,
+                    detail: IpcToolCallDetail::Edit {
+                        file_path,
+                        old_string: Some(old_string),
+                        new_string: Some(new_string),
+                        unified_diff: None,
+                    },
+                    truncated: false,
+                    spill_path: None,
+                };
+            }
+        };
+        if metadata.is_dir() {
+            let message = format!("Unable to edit `{file_path}`: path is a directory");
             return ToolExecutionResult {
                 output: message,
                 is_error: true,
@@ -375,10 +539,13 @@ impl BuiltInToolRegistry {
                     new_string: Some(new_string),
                     unified_diff: None,
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
-        if let Err(err) = self.tracker.verify_unchanged(&abs) {
+        if !self.tracker.has_read(&abs) {
+            let err = DirtyWriteError::Unread(abs.clone());
             let message = format!("Dirty write blocked for `{file_path}`: {err}");
             return ToolExecutionResult {
                 output: message,
@@ -389,6 +556,8 @@ impl BuiltInToolRegistry {
                     new_string: Some(new_string),
                     unified_diff: None,
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
@@ -405,9 +574,31 @@ impl BuiltInToolRegistry {
                         new_string: Some(new_string),
                         unified_diff: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
+
+        if let Err(err) = self
+            .tracker
+            .verify_unchanged_from_bytes(&abs, &bytes, &metadata)
+        {
+            let message = format!("Dirty write blocked for `{file_path}`: {err}");
+            return ToolExecutionResult {
+                output: message,
+                is_error: true,
+                detail: IpcToolCallDetail::Edit {
+                    file_path,
+                    old_string: Some(old_string),
+                    new_string: Some(new_string),
+                    unified_diff: None,
+                },
+                truncated: false,
+                spill_path: None,
+            };
+        }
+
         let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(_) => {
@@ -421,6 +612,8 @@ impl BuiltInToolRegistry {
                         new_string: Some(new_string),
                         unified_diff: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
@@ -434,6 +627,15 @@ impl BuiltInToolRegistry {
         if positions.is_empty() {
             let mut diagnostic =
                 format!("edit failed: `old_string` was not found in `{file_path}`\n");
+            if text.contains("\r\n")
+                && !old_string.contains("\r\n")
+                && old_string.contains('\n')
+                && text.replace("\r\n", "\n").contains(&old_string)
+            {
+                diagnostic.push_str(
+                    "Hint: file uses CRLF (\\r\\n) line endings while `old_string` uses LF (\\n).\n",
+                );
+            }
             let first_hint_line = old_string.lines().next().unwrap_or("");
             if !first_hint_line.is_empty() {
                 let trimmed = first_hint_line.trim();
@@ -455,7 +657,36 @@ impl BuiltInToolRegistry {
                     diagnostic.push_str(&format!(
                         "Hint: first line `{first_hint_line}` does not appear in the file.\n"
                     ));
-                    if !file_lines.is_empty() {
+                    // Look for the most distinctive non-empty line in `old_string`.
+                    let alt_anchor = old_string
+                        .lines()
+                        .skip(1)
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .max_by_key(|line| line.len());
+                    if let Some(anchor) = alt_anchor {
+                        if let Some(index) = file_lines.iter().position(|line| line.trim() == anchor)
+                        {
+                            diagnostic.push_str(&format!(
+                                "Hint: distinctive line `{anchor}` appears at line {}.\nContext (±3 lines):\n",
+                                index + 1
+                            ));
+                            diagnostic.push_str(&numbered_range(
+                                &file_lines,
+                                index.saturating_sub(3),
+                                (index + 4).min(file_lines.len()),
+                                Some(index),
+                            ));
+                        } else if !file_lines.is_empty() {
+                            diagnostic.push_str("First lines of the file:\n");
+                            diagnostic.push_str(&numbered_range(
+                                &file_lines,
+                                0,
+                                3.min(file_lines.len()),
+                                None,
+                            ));
+                        }
+                    } else if !file_lines.is_empty() {
                         diagnostic.push_str("First lines of the file:\n");
                         diagnostic.push_str(&numbered_range(
                             &file_lines,
@@ -475,6 +706,8 @@ impl BuiltInToolRegistry {
                     new_string: Some(new_string),
                     unified_diff: None,
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
@@ -509,6 +742,8 @@ impl BuiltInToolRegistry {
                     new_string: Some(new_string),
                     unified_diff: None,
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
@@ -518,10 +753,7 @@ impl BuiltInToolRegistry {
             text.replacen(&old_string, &new_string, 1)
         };
 
-        let permissions = tokio::fs::metadata(&abs)
-            .await
-            .ok()
-            .map(|meta| meta.permissions());
+        let permissions = Some(metadata.permissions());
         if let Err(err) = atomic_replace(&abs, new_text.as_bytes(), permissions).await {
             let message = format!("Unable to atomically write `{file_path}`: {err}");
             return ToolExecutionResult {
@@ -533,10 +765,12 @@ impl BuiltInToolRegistry {
                     new_string: Some(new_string),
                     unified_diff: None,
                 },
+                truncated: false,
+                spill_path: None,
             };
         }
 
-        match std::fs::metadata(&abs) {
+        match tokio::fs::metadata(&abs).await {
             Ok(meta) => {
                 let fingerprint = FileFingerprint::from_bytes_metadata(new_text.as_bytes(), &meta);
                 self.tracker.record(abs.clone(), fingerprint);
@@ -553,6 +787,8 @@ impl BuiltInToolRegistry {
                         new_string: Some(new_string),
                         unified_diff: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         }
@@ -569,6 +805,8 @@ impl BuiltInToolRegistry {
                 new_string: Some(new_string),
                 unified_diff: Some(diff),
             },
+            truncated: false,
+            spill_path: None,
         }
     }
 
@@ -586,12 +824,32 @@ impl BuiltInToolRegistry {
             Ok(value) => value.unwrap_or_else(|| ".".to_string()),
             Err(message) => return search_error("grep", json!(pattern), pattern, message),
         };
-        let glob_filter = match opt_str(args, "glob").or_else(|_| opt_str(args, "include")) {
-            Ok(value) => value,
+        let glob_filter = match opt_str(args, "glob") {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => match opt_str(args, "include") {
+                Ok(value) => value,
+                Err(message) => return search_error("grep", json!(pattern), pattern, message),
+            },
             Err(message) => return search_error("grep", json!(pattern), pattern, message),
         };
         let case_insensitive = match opt_bool(args, "case_insensitive", false) {
             Ok(value) => value,
+            Err(message) => return search_error("grep", json!(pattern), pattern, message),
+        };
+        let fixed_strings = match opt_bool(args, "fixed_strings", false) {
+            Ok(value) => value,
+            Err(message) => return search_error("grep", json!(pattern), pattern, message),
+        };
+        let files_only = match opt_bool(args, "files_only", false) {
+            Ok(value) => value,
+            Err(message) => return search_error("grep", json!(pattern), pattern, message),
+        };
+        let include_hidden = match opt_bool(args, "include_hidden", false) {
+            Ok(value) => value,
+            Err(message) => return search_error("grep", json!(pattern), pattern, message),
+        };
+        let context_lines = match opt_u64(args, "context_lines", 0) {
+            Ok(value) => (value as usize).min(MAX_GREP_CONTEXT_LINES),
             Err(message) => return search_error("grep", json!(pattern), pattern, message),
         };
         let max_results = match opt_u64(args, "max_results", GREP_DEFAULT_LIMIT as u64) {
@@ -599,26 +857,40 @@ impl BuiltInToolRegistry {
             Err(message) => return search_error("grep", json!(pattern), pattern, message),
         };
 
+        let mode_str = if files_only {
+            "files_with_matches"
+        } else {
+            "content"
+        };
         let cwd = normalize_path(&ctx.cwd);
         let root = resolve_path(&cwd, &path_arg);
         let started = Instant::now();
         let pattern_for_task = pattern.clone();
         let cwd_for_task = cwd.clone();
         let root_for_task = root.clone();
+        let cancel_for_task = ctx.cancel.clone();
+        let opts = GrepOptions {
+            glob_filter,
+            case_insensitive,
+            fixed_strings,
+            files_only,
+            include_hidden,
+            context_lines,
+            cap: max_results,
+        };
         let result = tokio::task::spawn_blocking(move || {
             grep_sync(
                 &root_for_task,
                 &cwd_for_task,
                 &pattern_for_task,
-                glob_filter.as_deref(),
-                case_insensitive,
-                max_results,
+                &opts,
+                &cancel_for_task,
             )
         })
         .await;
         let duration_ms = started.elapsed().as_millis() as u64;
 
-        let (matches, files, truncated) = match result {
+        let outcome = match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(message)) => {
                 return ToolExecutionResult {
@@ -634,8 +906,10 @@ impl BuiltInToolRegistry {
                         duration_ms: Some(duration_ms),
                         duration_seconds: Some(duration_ms as f64 / 1000.0),
                         truncated: None,
-                        mode: Some("content".to_string()),
+                        mode: Some(mode_str.to_string()),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
             Err(join_err) => {
@@ -653,27 +927,48 @@ impl BuiltInToolRegistry {
                         duration_ms: Some(duration_ms),
                         duration_seconds: Some(duration_ms as f64 / 1000.0),
                         truncated: None,
-                        mode: Some("content".to_string()),
+                        mode: Some(mode_str.to_string()),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
 
-        let output = if matches.is_empty() {
+        let output = if files_only {
+            if outcome.files.is_empty() {
+                format!("No matches found for `{pattern}` in `{path_arg}`")
+            } else {
+                let mut out = String::new();
+                for file in &outcome.files {
+                    out.push_str(file);
+                    out.push('\n');
+                }
+                if outcome.truncated {
+                    out.push_str(&format!("[results truncated at {max_results} files]\n"));
+                }
+                out
+            }
+        } else if outcome.match_count == 0 {
             format!("No matches found for `{pattern}` in `{path_arg}`")
         } else {
             let mut out = String::new();
-            for item in &matches {
-                out.push_str(&format!("{}:{}:{}\n", item.file, item.line, item.text));
+            for line in &outcome.lines {
+                out.push_str(line);
+                out.push('\n');
             }
-            if truncated {
+            if outcome.truncated {
                 out.push_str(&format!("[results truncated at {max_results} matches]\n"));
             }
             out
         };
-        let file_paths: Vec<String> = files;
-        let num_files = file_paths.len();
-        let num_matches = matches.len();
+
+        let num_files = outcome.files.len();
+        let num_matches = if files_only {
+            None
+        } else {
+            Some(outcome.match_count)
+        };
 
         ToolExecutionResult {
             output: output.clone(),
@@ -682,14 +977,16 @@ impl BuiltInToolRegistry {
                 query: pattern,
                 tool_name: Some("grep".to_string()),
                 content: Some(output),
-                file_paths: Some(file_paths),
+                file_paths: Some(outcome.files),
                 num_files: Some(num_files),
-                num_matches: Some(num_matches),
+                num_matches,
                 duration_ms: Some(duration_ms),
                 duration_seconds: Some(duration_ms as f64 / 1000.0),
-                truncated: Some(truncated),
-                mode: Some("content".to_string()),
+                truncated: Some(outcome.truncated),
+                mode: Some(mode_str.to_string()),
             },
+            truncated: false,
+            spill_path: None,
         }
     }
 
@@ -707,6 +1004,10 @@ impl BuiltInToolRegistry {
             Ok(value) => value.unwrap_or_else(|| ".".to_string()),
             Err(message) => return search_error("glob", json!(pattern), pattern, message),
         };
+        let include_hidden = match opt_bool(args, "include_hidden", false) {
+            Ok(value) => value,
+            Err(message) => return search_error("glob", json!(pattern), pattern, message),
+        };
         let max_results = match opt_u64(args, "max_results", GLOB_DEFAULT_LIMIT as u64) {
             Ok(value) => value.max(1).min(GLOB_DEFAULT_LIMIT as u64) as usize,
             Err(message) => return search_error("glob", json!(pattern), pattern, message),
@@ -717,8 +1018,16 @@ impl BuiltInToolRegistry {
         let started = Instant::now();
         let pattern_for_task = pattern.clone();
         let cwd_for_task = cwd.clone();
+        let cancel_for_task = ctx.cancel.clone();
         let result = tokio::task::spawn_blocking(move || {
-            glob_sync(&root, &cwd_for_task, &pattern_for_task, max_results)
+            glob_sync(
+                &root,
+                &cwd_for_task,
+                &pattern_for_task,
+                include_hidden,
+                max_results,
+                &cancel_for_task,
+            )
         })
         .await;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -741,6 +1050,8 @@ impl BuiltInToolRegistry {
                         truncated: None,
                         mode: Some("files".to_string()),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
             Err(join_err) => {
@@ -760,6 +1071,8 @@ impl BuiltInToolRegistry {
                         truncated: None,
                         mode: Some("files".to_string()),
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
@@ -793,6 +1106,8 @@ impl BuiltInToolRegistry {
                 truncated: Some(truncated),
                 mode: Some("files".to_string()),
             },
+            truncated: false,
+            spill_path: None,
         }
     }
 
@@ -814,6 +1129,8 @@ impl BuiltInToolRegistry {
                         output: Some(message),
                         exit_code: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
@@ -823,6 +1140,21 @@ impl BuiltInToolRegistry {
             opt_u64(args, "timeout", DEFAULT_BASH_TIMEOUT_MS)
         };
         let timeout_ms = match timeout_value {
+            Ok(0) => {
+                let message = "argument `timeout_ms` must be at least 1".to_string();
+                return ToolExecutionResult {
+                    output: message.clone(),
+                    is_error: true,
+                    detail: IpcToolCallDetail::Shell {
+                        command,
+                        cwd: Some(ctx.cwd.display().to_string()),
+                        output: Some(message),
+                        exit_code: None,
+                    },
+                    truncated: false,
+                    spill_path: None,
+                };
+            }
             Ok(value) => value.min(MAX_BASH_TIMEOUT_MS),
             Err(message) => {
                 return ToolExecutionResult {
@@ -834,6 +1166,8 @@ impl BuiltInToolRegistry {
                         output: Some(message),
                         exit_code: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
@@ -861,17 +1195,13 @@ impl BuiltInToolRegistry {
                         output: Some(message),
                         exit_code: None,
                     },
+                    truncated: false,
+                    spill_path: None,
                 };
             }
         };
 
-        let mut output = shell_result.stdout.clone();
-        if !shell_result.stderr.is_empty() {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(&shell_result.stderr);
-        }
+        let mut output = shell_result.combined;
         let mut push_status = |line: &str| {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
@@ -879,6 +1209,12 @@ impl BuiltInToolRegistry {
             output.push_str(line);
             output.push('\n');
         };
+        if shell_result.truncated_bytes > 0 {
+            push_status(&format!(
+                "[output capture memory limit reached: {} additional bytes omitted]",
+                shell_result.truncated_bytes
+            ));
+        }
         if shell_result.timed_out {
             push_status(&format!("[command timed out after {timeout_ms} ms]"));
         }
@@ -905,6 +1241,8 @@ impl BuiltInToolRegistry {
                 output: Some(output),
                 exit_code: shell_result.exit_code,
             },
+            truncated: false,
+            spill_path: None,
         }
     }
 }
@@ -963,6 +1301,18 @@ fn parse_arguments(call: &ToolCall) -> Result<Value, String> {
         }
         Ok(value) => Ok(value),
         Err(err) => Err(format!("Invalid JSON arguments: {err}")),
+    }
+}
+
+fn truncate_display_line(line: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if let Some((cut_idx, _)) = line.char_indices().nth(max_chars) {
+        let omitted = line[cut_idx..].chars().count();
+        std::borrow::Cow::Owned(format!(
+            "{}... [line truncated: {omitted} chars omitted]",
+            &line[..cut_idx]
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(line)
     }
 }
 
@@ -1042,24 +1392,33 @@ fn bound_opt_text(slot: &mut Option<String>, max_chars: usize) {
 /// Bounds auxiliary detail text strictly within `max_chars` (including marker)
 /// on UTF-8 char boundaries, keeping balanced head/tail halves.
 fn truncate_detail_text(text: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let total = chars.len();
+    let total = text.chars().count();
     if max_chars == 0 || total <= max_chars {
         return text.to_string();
     }
     let marker = "\n... [content truncated] ...\n";
     let marker_len = marker.chars().count();
     if max_chars <= marker_len + 2 {
-        return chars.into_iter().take(max_chars).collect();
+        return text.chars().take(max_chars).collect();
     }
     let keep = max_chars - marker_len;
     let head_len = keep / 2;
     let tail_len = keep - head_len;
-    let mut out = String::with_capacity(max_chars * 4);
-    out.extend(chars.iter().take(head_len));
-    out.push_str(marker);
-    out.extend(chars.iter().skip(total - tail_len));
-    out
+    let head_end = text
+        .char_indices()
+        .nth(head_len)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let tail_start = if tail_len == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .rev()
+            .nth(tail_len - 1)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
 }
 
 fn read_error(
@@ -1079,6 +1438,8 @@ fn read_error(
             offset,
             limit,
         },
+        truncated: false,
+        spill_path: None,
     }
 }
 
@@ -1095,6 +1456,8 @@ fn write_error(
             file_path,
             content: None,
         },
+        truncated: false,
+        spill_path: None,
     }
 }
 
@@ -1121,6 +1484,8 @@ fn edit_error(
             new_string,
             unified_diff: None,
         },
+        truncated: false,
+        spill_path: None,
     }
 }
 
@@ -1140,6 +1505,8 @@ fn search_error(tool: &str, _input: Value, query: String, message: String) -> To
             truncated: None,
             mode: Some(if tool == "glob" { "files" } else { "content" }.to_string()),
         },
+        truncated: false,
+        spill_path: None,
     }
 }
 
@@ -1207,12 +1574,20 @@ fn numbered_range(lines: &[&str], start: usize, end: usize, highlight: Option<us
     out
 }
 
+#[derive(Clone, Copy)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
 fn unified_diff(old: &str, new: &str, label: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
     if old == new {
         return format!("--- a/{label}\n+++ b/{label}\n(no changes)\n");
     }
+
     let mut prefix = 0;
     while prefix < old_lines.len()
         && prefix < new_lines.len()
@@ -1227,6 +1602,157 @@ fn unified_diff(old: &str, new: &str, label: &str) -> String {
     {
         suffix += 1;
     }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    // If the changed window is too large for an exact LCS matrix, fall back to
+    // a single bounded hunk over the prefix/suffix slice.
+    if old_mid.len().saturating_mul(new_mid.len()) > MAX_LCS_CELLS {
+        return single_hunk_diff(&old_lines, &new_lines, prefix, suffix, label);
+    }
+
+    // Build LCS DP table on the trimmed middle slice.
+    let m = old_mid.len();
+    let n = new_mid.len();
+    let stride = n + 1;
+    let mut dp = vec![0u32; (m + 1) * stride];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * stride + j] = if old_mid[i] == new_mid[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+
+    let mut ops: Vec<DiffOp<'_>> = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for line in &old_lines[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < m && j < n {
+        if old_mid[i] == new_mid[j] {
+            ops.push(DiffOp::Equal(old_mid[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+            ops.push(DiffOp::Delete(old_mid[i]));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(new_mid[j]));
+            j += 1;
+        }
+    }
+    while i < m {
+        ops.push(DiffOp::Delete(old_mid[i]));
+        i += 1;
+    }
+    while j < n {
+        ops.push(DiffOp::Insert(new_mid[j]));
+        j += 1;
+    }
+    for line in &old_lines[old_lines.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    render_unified_hunks(&ops, label, 3)
+}
+
+fn render_unified_hunks(ops: &[DiffOp<'_>], label: &str, context: usize) -> String {
+    let mut old_pos = vec![0usize; ops.len() + 1];
+    let mut new_pos = vec![0usize; ops.len() + 1];
+    for (idx, op) in ops.iter().enumerate() {
+        old_pos[idx + 1] = old_pos[idx]
+            + match op {
+                DiffOp::Equal(_) | DiffOp::Delete(_) => 1,
+                DiffOp::Insert(_) => 0,
+            };
+        new_pos[idx + 1] = new_pos[idx]
+            + match op {
+                DiffOp::Equal(_) | DiffOp::Insert(_) => 1,
+                DiffOp::Delete(_) => 0,
+            };
+    }
+
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0;
+    while idx < ops.len() {
+        if matches!(ops[idx], DiffOp::Equal(_)) {
+            idx += 1;
+            continue;
+        }
+        let start = idx.saturating_sub(context);
+        let mut end = idx + 1;
+        while end < ops.len() {
+            if !matches!(ops[end], DiffOp::Equal(_)) {
+                end += 1;
+                continue;
+            }
+            // Count consecutive Equal ops; merge if within 2*context of next change.
+            let mut eq_end = end;
+            while eq_end < ops.len() && matches!(ops[eq_end], DiffOp::Equal(_)) {
+                eq_end += 1;
+            }
+            if eq_end < ops.len() && eq_end - end <= context * 2 {
+                end = eq_end + 1;
+            } else {
+                end = (end + context).min(eq_end);
+                break;
+            }
+        }
+        if let Some(last) = hunks.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+            } else {
+                hunks.push((start, end));
+            }
+        } else {
+            hunks.push((start, end));
+        }
+        idx = end;
+    }
+
+    let mut out = format!("--- a/{label}\n+++ b/{label}\n");
+    for (start, end) in hunks {
+        let old_start = old_pos[start] + 1;
+        let old_count = old_pos[end] - old_pos[start];
+        let new_start = new_pos[start] + 1;
+        let new_count = new_pos[end] - new_pos[start];
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Equal(line) => {
+                    out.push(' ');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                DiffOp::Delete(line) => {
+                    out.push('-');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                DiffOp::Insert(line) => {
+                    out.push('+');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+fn single_hunk_diff(
+    old_lines: &[&str],
+    new_lines: &[&str],
+    prefix: usize,
+    suffix: usize,
+    label: &str,
+) -> String {
     let context = 3;
     let start = prefix.saturating_sub(context);
     let old_changed_end = old_lines.len().saturating_sub(suffix);
@@ -1258,12 +1784,38 @@ fn unified_diff(old: &str, new: &str, label: &str) -> String {
     out
 }
 
+/// Resolves a symlink target so atomic writes preserve symlinks instead of
+/// replacing them with regular files.
+async fn resolve_write_target(path: &Path) -> PathBuf {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if let Ok(canon) = tokio::fs::canonicalize(path).await {
+                return canon;
+            }
+            if let Ok(link_target) = tokio::fs::read_link(path).await {
+                if link_target.is_absolute() {
+                    return link_target;
+                }
+                if let Some(parent) = path.parent() {
+                    return normalize_path(&parent.join(link_target));
+                }
+            }
+            path.to_path_buf()
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 async fn atomic_replace(
     path: &Path,
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let target = resolve_write_target(path).await;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
     let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
         ".rworker-edit-{}-{}.tmp",
@@ -1280,13 +1832,13 @@ async fn atomic_replace(
             return Err(err);
         }
     }
-    match tokio::fs::rename(&tmp_path, path).await {
+    match tokio::fs::rename(&tmp_path, &target).await {
         Ok(()) => Ok(()),
         Err(err) => {
             #[cfg(windows)]
             {
-                if tokio::fs::remove_file(path).await.is_ok() {
-                    if tokio::fs::rename(&tmp_path, path).await.is_ok() {
+                if tokio::fs::remove_file(&target).await.is_ok() {
+                    if tokio::fs::rename(&tmp_path, &target).await.is_ok() {
                         return Ok(());
                     }
                 }
@@ -1297,17 +1849,22 @@ async fn atomic_replace(
     }
 }
 
-fn build_walker(root: &Path) -> WalkBuilder {
+fn build_walker(root: &Path, include_hidden: bool) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
         .standard_filters(true)
-        .hidden(true)
+        .hidden(!include_hidden)
         .parents(true)
         .ignore(true)
         .git_global(false)
         .git_ignore(true)
         .git_exclude(true)
         .require_git(false);
+    if include_hidden {
+        builder.filter_entry(|entry| {
+            entry.depth() == 0 || entry.file_name().to_str() != Some(".git")
+        });
+    }
     builder
 }
 
@@ -1324,37 +1881,124 @@ fn build_glob_set(pattern: &str) -> Result<GlobSet, String> {
         .map_err(|err| format!("invalid glob pattern `{pattern}`: {err}"))
 }
 
-#[derive(Debug)]
-struct GrepMatch {
-    file: String,
-    line: u64,
-    text: String,
+struct GrepOptions {
+    glob_filter: Option<String>,
+    case_insensitive: bool,
+    fixed_strings: bool,
+    files_only: bool,
+    include_hidden: bool,
+    context_lines: usize,
+    cap: usize,
 }
 
-type GrepOutcome = (Vec<GrepMatch>, Vec<String>, bool);
+struct GrepOutcome {
+    lines: Vec<String>,
+    files: Vec<String>,
+    match_count: usize,
+    truncated: bool,
+}
+
+struct GrepSink<'a> {
+    display: &'a str,
+    files_only: bool,
+    cap: usize,
+    cancel: &'a CancellationToken,
+    lines: &'a mut Vec<String>,
+    matched_files: &'a mut BTreeSet<String>,
+    match_count: &'a mut usize,
+    truncated: &'a mut bool,
+    need_separator: bool,
+}
+
+impl<'a> Sink for GrepSink<'a> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if self.files_only {
+            if self.matched_files.len() >= self.cap {
+                *self.truncated = true;
+                return Ok(false);
+            }
+            self.matched_files.insert(self.display.to_string());
+            return Ok(false);
+        }
+        if *self.match_count >= self.cap {
+            *self.truncated = true;
+            return Ok(false);
+        }
+        if self.need_separator {
+            self.lines.push("--".to_string());
+            self.need_separator = false;
+        }
+        let line_no = mat.line_number().unwrap_or(0);
+        let raw = String::from_utf8_lossy(mat.bytes());
+        let trimmed = raw.trim_end_matches(['\n', '\r']);
+        let text = truncate_display_line(trimmed, MAX_GREP_LINE_CHARS);
+        self.matched_files.insert(self.display.to_string());
+        *self.match_count += 1;
+        self.lines.push(format!("{}:{}:{}", self.display, line_no, text));
+        Ok(true)
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, io::Error> {
+        if self.files_only || self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if *self.match_count >= self.cap {
+            return Ok(false);
+        }
+        if self.need_separator {
+            self.lines.push("--".to_string());
+            self.need_separator = false;
+        }
+        let line_no = ctx.line_number().unwrap_or(0);
+        let raw = String::from_utf8_lossy(ctx.bytes());
+        let trimmed = raw.trim_end_matches(['\n', '\r']);
+        let text = truncate_display_line(trimmed, MAX_GREP_LINE_CHARS);
+        self.lines.push(format!("{}-{}-{}", self.display, line_no, text));
+        Ok(true)
+    }
+
+    fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
+        if !self.files_only && !self.lines.is_empty() {
+            self.need_separator = true;
+        }
+        Ok(true)
+    }
+}
 
 fn grep_sync(
     root: &Path,
     cwd: &Path,
     pattern: &str,
-    glob_filter: Option<&str>,
-    case_insensitive: bool,
-    cap: usize,
+    opts: &GrepOptions,
+    cancel: &CancellationToken,
 ) -> Result<GrepOutcome, String> {
     if !root.exists() {
         return Err(format!("Search path does not exist: `{}`", root.display()));
     }
     let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(case_insensitive)
+        .case_insensitive(opts.case_insensitive)
+        .fixed_strings(opts.fixed_strings)
         .build(pattern)
         .map_err(|err| format!("invalid regex `{pattern}`: {err}"))?;
-    let glob_set = match glob_filter {
+    let glob_set = match opts.glob_filter.as_deref() {
         Some(filter) => Some(build_glob_set(filter)?),
         None => None,
     };
 
     let mut files: Vec<PathBuf> = Vec::new();
-    for entry in build_walker(root).build() {
+    for entry in build_walker(root, opts.include_hidden).build() {
+        if cancel.is_cancelled() {
+            return Err("Search canceled".to_string());
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => continue,
@@ -1384,48 +2028,68 @@ fn grep_sync(
     }
     files.sort();
 
-    let mut searcher = SearcherBuilder::new().line_number(true).build();
-    let mut matches: Vec<GrepMatch> = Vec::new();
+    let mut builder = SearcherBuilder::new();
+    builder
+        .line_number(true)
+        .binary_detection(BinaryDetection::quit(b'\x00'));
+    if !opts.files_only && opts.context_lines > 0 {
+        builder
+            .before_context(opts.context_lines)
+            .after_context(opts.context_lines);
+    }
+    let mut searcher = builder.build();
+    let mut lines: Vec<String> = Vec::new();
     let mut matched_files: BTreeSet<String> = BTreeSet::new();
+    let mut match_count = 0usize;
     let mut truncated = false;
 
     for path in &files {
+        if cancel.is_cancelled() {
+            return Err("Search canceled".to_string());
+        }
         if truncated {
             break;
         }
         let display = display_relative(cwd, path);
-        let on_match = |line_no: u64, line: &str| -> Result<bool, io::Error> {
-            if matches.len() >= cap {
-                truncated = true;
-                return Ok(false);
-            }
-            let text = line.trim_end_matches(['\n', '\r']).to_string();
-            matched_files.insert(display.clone());
-            matches.push(GrepMatch {
-                file: display.clone(),
-                line: line_no,
-                text,
-            });
-            Ok(true)
+        let mut sink = GrepSink {
+            display: &display,
+            files_only: opts.files_only,
+            cap: opts.cap,
+            cancel,
+            lines: &mut lines,
+            matched_files: &mut matched_files,
+            match_count: &mut match_count,
+            truncated: &mut truncated,
+            need_separator: false,
         };
-        let _ = searcher.search_path(&matcher, path, Lossy(on_match));
+        let _ = searcher.search_path(&matcher, path, &mut sink);
     }
 
-    Ok((matches, matched_files.into_iter().collect(), truncated))
+    Ok(GrepOutcome {
+        lines,
+        files: matched_files.into_iter().collect(),
+        match_count,
+        truncated,
+    })
 }
 
 fn glob_sync(
     root: &Path,
     cwd: &Path,
     pattern: &str,
+    include_hidden: bool,
     cap: usize,
+    cancel: &CancellationToken,
 ) -> Result<(Vec<String>, bool), String> {
     if !root.exists() {
         return Err(format!("Search path does not exist: `{}`", root.display()));
     }
     let glob_set = build_glob_set(pattern)?;
     let mut matched: Vec<String> = Vec::new();
-    for entry in build_walker(root).build() {
+    for entry in build_walker(root, include_hidden).build() {
+        if cancel.is_cancelled() {
+            return Err("Search canceled".to_string());
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => continue,
@@ -1457,7 +2121,7 @@ fn glob_sync(
 fn read_definition() -> ToolDefinition {
     ToolDefinition {
         name: "read".to_string(),
-        description: "Read a UTF-8 text file relative to the session cwd, with 1-based line numbers and a configurable offset/limit (default 1/2000). Rejects binary files containing NUL bytes and records mtime/size/sha256 for dirty-write protection.".to_string(),
+        description: "Read a UTF-8 text file relative to the session cwd, with 1-based line numbers and a configurable offset/limit (default 1/2000). Rejects directories, files over 16 MiB, and binary files containing NUL bytes; records mtime/size/sha256 for dirty-write protection.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1476,7 +2140,7 @@ fn read_definition() -> ToolDefinition {
 fn write_definition() -> ToolDefinition {
     ToolDefinition {
         name: "write".to_string(),
-        description: "Create or overwrite a file relative to the session cwd, creating parent directories as needed. Overwriting requires a prior read and is blocked if the file changed externally.".to_string(),
+        description: "Create or atomically overwrite a file relative to the session cwd, creating parent directories as needed. Overwriting requires a prior read and is blocked if the file changed externally.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1494,7 +2158,7 @@ fn write_definition() -> ToolDefinition {
 fn edit_definition() -> ToolDefinition {
     ToolDefinition {
         name: "edit".to_string(),
-        description: "Replace old_string with new_string in a previously-read file after the dirty-write check. Zero or multiple matches fail with real line-number context. Writes atomically and refreshes the read fingerprint.".to_string(),
+        description: "Replace old_string with new_string in a previously-read file after the dirty-write check. Zero or multiple matches fail with real line-number context. Writes atomically (preserving symlinks) with a multi-hunk unified diff and refreshes the read fingerprint.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1514,14 +2178,18 @@ fn edit_definition() -> ToolDefinition {
 fn grep_definition() -> ToolDefinition {
     ToolDefinition {
         name: "grep".to_string(),
-        description: "Regex search files under path respecting .gitignore. Results are capped at 500 and sorted by path and line, formatted path:line:text.".to_string(),
+        description: "Search text files under path respecting .gitignore (skipping binary files). Results are capped at 500 and sorted by path and line, formatted path:line:text.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Regular expression to search for." },
+                "pattern": { "type": "string", "description": "Regular expression (or literal string when fixed_strings=true) to search for." },
                 "path": { "type": "string", "default": ".", "description": "Directory or file to search, relative to the session cwd." },
                 "glob": { "type": "string", "description": "Optional glob filter for file paths." },
-                "case_insensitive": { "type": "boolean", "default": false, "description": "Case-insensitive regex matching." },
+                "case_insensitive": { "type": "boolean", "default": false, "description": "Case-insensitive matching." },
+                "fixed_strings": { "type": "boolean", "default": false, "description": "Treat pattern as a literal string instead of a regex." },
+                "files_only": { "type": "boolean", "default": false, "description": "Return matching file paths only (one per line)." },
+                "context_lines": { "type": "integer", "minimum": 0, "maximum": 20, "default": 0, "description": "Number of context lines before and after each match." },
+                "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden dotfiles/directories (always excludes .git)." },
                 "max_results": { "type": "integer", "minimum": 1, "maximum": 500, "default": 500, "description": "Result cap (clamped to 500)." }
             },
             "required": ["pattern"],
@@ -1541,6 +2209,7 @@ fn glob_definition() -> ToolDefinition {
             "properties": {
                 "pattern": { "type": "string", "description": "Glob pattern matched against paths relative to path." },
                 "path": { "type": "string", "default": ".", "description": "Directory to search, relative to the session cwd." },
+                "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden dotfiles/directories (always excludes .git)." },
                 "max_results": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 1000, "description": "Result cap (clamped to 1000)." }
             },
             "required": ["pattern"],
@@ -1554,12 +2223,12 @@ fn glob_definition() -> ToolDefinition {
 fn bash_definition() -> ToolDefinition {
     ToolDefinition {
         name: "bash".to_string(),
-        description: "Run a shell command relative to the session cwd with no stdin and piped stdout/stderr, isolated in its own process group. Timeout defaults to 120000 ms (max 600000 ms) and cancels the entire process group.".to_string(),
+        description: "Run a shell command (bash on Unix with /bin/sh fallback) relative to the session cwd with no stdin and interleaved piped stdout/stderr, isolated in its own process group. Timeout defaults to 120000 ms (min 1, max 600000 ms) and cancels the entire process group.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command to execute." },
-                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 600000, "default": 120000, "description": "Timeout in milliseconds (capped at 600000)." }
+                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000, "default": 120000, "description": "Timeout in milliseconds (1..=600000)." }
             },
             "required": ["command"],
             "additionalProperties": false

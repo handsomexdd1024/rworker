@@ -9,13 +9,13 @@ use rworker_wire::{IpcCommand, PromptFreezeInput};
 /// Built-in ACI tool specification injected at the head of every frozen prompt.
 /// Kept well below 800 tokens and strictly static (no timestamps/env/git data).
 pub const ACI_SYSTEM_PROMPT: &str = r#"You are an AI coding agent with access to six built-in ACI tools. All paths are resolved relative to the session working directory.
-- read(file_path, offset=1, limit=2000): read a UTF-8 text file with 1-based line numbers. Binary files containing NUL bytes are rejected. A successful read records the file fingerprint (mtime, size, sha256) for dirty-write protection.
-- write(file_path, content): create or overwrite a file, creating parent directories. Overwriting an existing file requires a prior read in this session; if the file changed externally since that read, the write is rejected. Re-read before retrying.
-- edit(file_path, old_string, new_string, replace_all=false): replace text after the dirty-write check. Zero or multiple matches fail with real line-number context; use replace_all=true or a unique anchor. Writes atomically and refreshes the read fingerprint.
-- grep(pattern, path=".", glob?, case_insensitive=false): regex search respecting .gitignore; results are capped at 500 and sorted by path and line as path:line:text.
-- glob(pattern, path="."): find files matching a glob respecting .gitignore; results are capped at 1000 and sorted.
-- bash(command, timeout_ms=120000, max 600000): run a shell command with no stdin and piped output in its own process group; on timeout or cancellation the entire process group is terminated.
-Outputs longer than 32,000 characters keep the first and last 50% inline and spill the full text to a log file whose path is reported. Never repeat a failing call unchanged; inspect preconditions first."#;
+- read(file_path, offset=1, limit=2000): read a UTF-8 text file with 1-based line numbers. Rejects directories, files over 16 MiB, and binary files containing NUL bytes. Records mtime/size/sha256 for dirty-write protection.
+- write(file_path, content): create or atomically overwrite a file, creating parent directories. Overwriting requires a prior read in this session; if modified externally, re-read first.
+- edit(file_path, old_string, new_string, replace_all=false): replace text after the dirty-write check. Zero or multiple matches fail with line context; writes atomically and returns a unified diff.
+- grep(pattern, path=".", glob?, case_insensitive=false, fixed_strings=false, files_only=false, context_lines=0, include_hidden=false): search text files respecting .gitignore (skipping binaries); capped at 500 results.
+- glob(pattern, path=".", include_hidden=false): find files matching a glob respecting .gitignore; capped at 1000 sorted paths.
+- bash(command, timeout_ms=120000, range 1..=600000): run a shell command with no stdin and interleaved piped output in its own process group.
+Outputs over 32,000 characters keep the first and last 50% inline and spill the full text to a log file. Never repeat a failing call unchanged; inspect preconditions first."#;
 
 /// Kind string used for skill-backed commands in `IpcCommand`.
 pub const SKILL_COMMAND_KIND: &str = "skill";
@@ -280,8 +280,14 @@ pub fn build_frozen_system_prompt(inp: &PromptFreezeInput) -> String {
     if !skills.is_empty() {
         let mut body = String::new();
         for skill in &skills {
+            let rel_path = skill
+                .path
+                .strip_prefix(&inp.cwd)
+                .unwrap_or(&skill.path)
+                .to_string_lossy()
+                .replace('\\', "/");
             body.push_str(&format!(
-                "- {}: {}\n",
+                "- {}: {} ({rel_path})\n",
                 skill.name,
                 compact_description(&skill.description)
             ));

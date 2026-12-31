@@ -107,15 +107,6 @@ const modelSchema = z
   })
   .strip();
 
-function isAnthropicModelId(id: string): boolean {
-  const normalized = id.trim().toLowerCase();
-  return (
-    normalized === "anthropic" ||
-    normalized.startsWith("anthropic/") ||
-    normalized.startsWith("anthropic:")
-  );
-}
-
 interface ExtractedModels {
   present: boolean;
   models: ProviderModel[] | null;
@@ -156,12 +147,6 @@ function extractModels(primary: unknown, fallback: unknown): ExtractedModels {
       );
     }
     const model = parsed.data as ProviderModel;
-    if (isAnthropicModelId(model.id)) {
-      throw new RworkerMappingError(
-        "unsupported_model",
-        `Anthropic model "${model.id}" is not supported; rworker exposes OpenAI-compatible models`,
-      );
-    }
     models.push(model);
   }
   return { present: true, models, raw };
@@ -780,7 +765,7 @@ function mapModel(value: unknown): ProviderModel | null {
   }
   const id = nonEmptyString(value.id);
   const label = stringValue(value.label);
-  if (id === undefined || label === undefined || isAnthropicModelId(id)) {
+  if (id === undefined || label === undefined) {
     return null;
   }
   const model: ProviderModel = { id, label };

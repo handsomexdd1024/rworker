@@ -26,6 +26,7 @@ pub struct ServeOptions {
     pub bili: Option<String>,
     pub api_protocol: Option<ApiProtocol>,
     pub model: Option<String>,
+    pub config_file: PathBuf,
     pub transcripts_dir: PathBuf,
 }
 
@@ -92,6 +93,7 @@ pub async fn run_serve_stdio(opts: ServeOptions) -> Result<()> {
         bili_proxy_url: opts.bili,
         api_protocol: opts.api_protocol,
         default_model: opts.model,
+        config_file: Some(opts.config_file),
         ..RuntimeOverrides::default()
     };
 

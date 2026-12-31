@@ -19,8 +19,9 @@ pub use batch::{execute_tool_batch, partition_contiguous_runs, BatchContext, Eve
 pub use circuit_breaker::CircuitBreaker;
 pub use config::{
     build_catalog, extract_default_extra_models, extract_provider_models_overlay,
-    is_anthropic_model_id, merge_models, parse_models_value, resolve_endpoint_config,
-    validate_mode, validate_thinking_option, ResolvedEndpointConfig, RuntimeOverrides,
+    is_anthropic_model_id, load_config_file, merge_models, merge_provider_options_with_config,
+    parse_models_value, resolve_endpoint_config, resolve_endpoint_config_with_model, validate_mode,
+    validate_thinking_option, ResolvedEndpointConfig, RuntimeOverrides, RworkerConfig,
     SessionSettings,
 };
 pub use manager::{RuntimeHub, RuntimeManager};

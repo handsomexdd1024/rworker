@@ -156,7 +156,8 @@ async fn write_creates_tracks_and_blocks_unread_overwrite() {
         .tracker
         .has_read(&resolve_path(cwd, "existing.txt")));
 
-    // Reading with offset/limit is 1-based and records the fingerprint.
+    // Reading with offset/limit is 1-based, records the fingerprint, and
+    // reports pagination metadata when additional lines remain.
     let partial = registry
         .execute(
             &make_call(
@@ -167,7 +168,9 @@ async fn write_creates_tracks_and_blocks_unread_overwrite() {
         )
         .await;
     assert_success(&partial, "read with offset");
-    assert_eq!(partial.output, "2\tbeta\n");
+    let expected_partial =
+        "2\tbeta\n... (showing lines 2-2 of 3; 1 line remaining; pass offset=3 to continue)\n";
+    assert_eq!(partial.output, expected_partial);
     match &partial.detail {
         IpcToolCallDetail::Read {
             content,
@@ -175,7 +178,7 @@ async fn write_creates_tracks_and_blocks_unread_overwrite() {
             limit,
             ..
         } => {
-            assert_eq!(content.as_deref(), Some("2\tbeta\n"));
+            assert_eq!(content.as_deref(), Some(expected_partial));
             assert_eq!(*offset, Some(2));
             assert_eq!(*limit, Some(1));
         }
@@ -1023,4 +1026,284 @@ async fn large_write_detail_content_is_bounded() {
         }
         other => panic!("unexpected detail: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn read_rejects_directories_and_truncates_very_long_lines() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let cwd = cwd_dir.path();
+    fs::create_dir_all(cwd.join("subdir")).unwrap();
+    write_fixture(cwd, "minified.js", &format!("var a='{}';\n", "x".repeat(5_000)));
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-read-opt");
+    let registry = BuiltInToolRegistry::new();
+
+    let dir_err = registry
+        .execute(&make_call("read", json!({"file_path": "subdir"})), &ctx)
+        .await;
+    assert_error(&dir_err, "read directory");
+    assert!(dir_err.output.contains("is a directory"));
+
+    let min_res = registry
+        .execute(&make_call("read", json!({"file_path": "minified.js"})), &ctx)
+        .await;
+    assert_success(&min_res, "read minified");
+    assert!(min_res.output.contains("[line truncated:"));
+    assert!(registry.tracker.has_read(&resolve_path(cwd, "minified.js")));
+}
+
+#[tokio::test]
+async fn edit_rejects_noop_hints_crlf_emits_multi_hunk_diff_and_preserves_symlinks() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let cwd = cwd_dir.path();
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-edit-opt");
+    let registry = BuiltInToolRegistry::new();
+
+    // Multi-hunk diff when distant lines change via replace_all.
+    let mut lines = Vec::new();
+    for i in 1..=30 {
+        if i == 2 || i == 28 {
+            lines.push(format!("TOKEN line {i}"));
+        } else {
+            lines.push(format!("plain line {i}"));
+        }
+    }
+    write_fixture(cwd, "multi.txt", &(lines.join("\n") + "\n"));
+    assert_success(
+        &registry
+            .execute(&make_call("read", json!({"file_path": "multi.txt"})), &ctx)
+            .await,
+        "read multi",
+    );
+
+    // No-op edit rejected early.
+    let noop = registry
+        .execute(
+            &make_call(
+                "edit",
+                json!({"file_path": "multi.txt", "old_string": "TOKEN", "new_string": "TOKEN"}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_error(&noop, "noop edit");
+    assert!(noop.output.contains("identical"));
+
+    let edited = registry
+        .execute(
+            &make_call(
+                "edit",
+                json!({
+                    "file_path": "multi.txt",
+                    "old_string": "TOKEN",
+                    "new_string": "FIXED",
+                    "replace_all": true
+                }),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_success(&edited, "multi-hunk edit");
+    let diff = match &edited.detail {
+        IpcToolCallDetail::Edit {
+            unified_diff: Some(diff),
+            ..
+        } => diff,
+        other => panic!("unexpected detail: {other:?}"),
+    };
+    assert_eq!(
+        diff.matches("@@ ").count(),
+        2,
+        "expected 2 disjoint hunks in diff:\n{diff}"
+    );
+
+    // CRLF mismatch hint.
+    write_fixture(cwd, "crlf.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    assert_success(
+        &registry
+            .execute(&make_call("read", json!({"file_path": "crlf.txt"})), &ctx)
+            .await,
+        "read crlf",
+    );
+    let crlf_err = registry
+        .execute(
+            &make_call(
+                "edit",
+                json!({
+                    "file_path": "crlf.txt",
+                    "old_string": "alpha\nbeta",
+                    "new_string": "alpha\nBETA"
+                }),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_error(&crlf_err, "crlf mismatch");
+    assert!(crlf_err.output.contains("CRLF"));
+
+    // Symlink preservation on Unix for both edit and write.
+    #[cfg(unix)]
+    {
+        write_fixture(cwd, "real.txt", "before\n");
+        std::os::unix::fs::symlink(cwd.join("real.txt"), cwd.join("link.txt")).unwrap();
+        assert_success(
+            &registry
+                .execute(&make_call("read", json!({"file_path": "link.txt"})), &ctx)
+                .await,
+            "read symlink",
+        );
+        assert_success(
+            &registry
+                .execute(
+                    &make_call(
+                        "edit",
+                        json!({"file_path": "link.txt", "old_string": "before", "new_string": "after"}),
+                    ),
+                    &ctx,
+                )
+                .await,
+            "edit symlink",
+        );
+        assert!(fs::symlink_metadata(cwd.join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(cwd.join("real.txt")).unwrap(), "after\n");
+
+        assert_success(
+            &registry
+                .execute(
+                    &make_call(
+                        "write",
+                        json!({"file_path": "link.txt", "content": "rewritten\n"}),
+                    ),
+                    &ctx,
+                )
+                .await,
+            "write symlink",
+        );
+        assert!(fs::symlink_metadata(cwd.join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(cwd.join("real.txt")).unwrap(),
+            "rewritten\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grep_and_glob_support_binary_skip_include_alias_fixed_files_only_context_and_hidden() {
+    let cwd_dir = tempfile::tempdir().expect("cwd");
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let cwd = cwd_dir.path();
+    create_ignored_tree(cwd);
+    write_fixture(cwd, "bin.dat", "needle\0binary\n");
+    write_fixture(cwd, ".git/config", "needle inside git\n");
+    write_fixture(cwd, "regex.txt", "foo[1]+(bar)\nother\nctx1\nmatch_here\nctx2\n");
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-grep-opt");
+    let registry = BuiltInToolRegistry::new();
+
+    // Binary files containing NUL bytes are skipped.
+    let no_bin = registry
+        .execute(&make_call("grep", json!({"pattern": "needle"})), &ctx)
+        .await;
+    assert_success(&no_bin, "grep skips binary");
+    assert!(!no_bin.output.contains("bin.dat"));
+
+    // `include` alias works when `glob` is absent.
+    let include_alias = registry
+        .execute(
+            &make_call("grep", json!({"pattern": "needle", "include": "b.txt"})),
+            &ctx,
+        )
+        .await;
+    assert_success(&include_alias, "grep include alias");
+    assert_eq!(
+        include_alias.output.trim_end(),
+        "b.txt:1:needle beta\nb.txt:3:needle beta2"
+    );
+
+    // `fixed_strings` searches regex metacharacters literally.
+    let fixed = registry
+        .execute(
+            &make_call(
+                "grep",
+                json!({"pattern": "foo[1]+(bar)", "fixed_strings": true}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_success(&fixed, "grep fixed_strings");
+    assert_eq!(fixed.output.trim_end(), "regex.txt:1:foo[1]+(bar)");
+
+    // `files_only` returns unique paths and sets mode=files_with_matches.
+    let files_only = registry
+        .execute(
+            &make_call("grep", json!({"pattern": "needle", "files_only": true})),
+            &ctx,
+        )
+        .await;
+    assert_success(&files_only, "grep files_only");
+    assert_eq!(files_only.output.trim_end(), "a.txt\nb.txt\nsub/c.txt");
+    assert!(matches!(
+        files_only.detail,
+        IpcToolCallDetail::Search {
+            mode: Some(ref m),
+            num_files: Some(3),
+            num_matches: None,
+            ..
+        } if m == "files_with_matches"
+    ));
+
+    // `context_lines` includes surrounding lines.
+    let with_ctx = registry
+        .execute(
+            &make_call(
+                "grep",
+                json!({"pattern": "match_here", "context_lines": 1}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_success(&with_ctx, "grep context_lines");
+    assert!(with_ctx.output.contains("regex.txt-3-ctx1"));
+    assert!(with_ctx.output.contains("regex.txt:4:match_here"));
+    assert!(with_ctx.output.contains("regex.txt-5-ctx2"));
+
+    // `include_hidden: true` finds dotfiles while still excluding `.git/`.
+    let hidden_grep = registry
+        .execute(
+            &make_call(
+                "grep",
+                json!({"pattern": "needle", "include_hidden": true}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_success(&hidden_grep, "grep include_hidden");
+    assert!(hidden_grep.output.contains(".hidden.txt:1:needle hidden file"));
+    assert!(!hidden_grep.output.contains(".git/"));
+
+    let hidden_glob = registry
+        .execute(
+            &make_call("glob", json!({"pattern": "*", "include_hidden": true})),
+            &ctx,
+        )
+        .await;
+    assert_success(&hidden_glob, "glob include_hidden");
+    assert!(hidden_glob.output.contains(".hidden.txt"));
+    assert!(!hidden_glob.output.contains(".git/"));
+
+    // `timeout_ms: 0` on bash is rejected cleanly.
+    let zero_timeout = registry
+        .execute(
+            &make_call("bash", json!({"command": "true", "timeout_ms": 0})),
+            &ctx,
+        )
+        .await;
+    assert_error(&zero_timeout, "bash zero timeout");
+    assert!(zero_timeout.output.contains("at least 1"));
 }

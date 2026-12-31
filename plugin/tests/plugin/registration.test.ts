@@ -100,6 +100,34 @@ test("catalog cache key is deterministic, scoped, and never contains raw secrets
   assert.notEqual(workspaceKey, otherWorkspaceKey);
   assert.notEqual(globalKey, differentEnvKey);
   assert.notEqual(globalKey, differentCommandKey);
+
+  // Editing rworker's XDG config file invalidates the catalog cache key.
+  const cfgDir = await fs.mkdtemp(path.join(os.tmpdir(), "rworker-plugin-cfg-"));
+  try {
+    const cfgPath = path.join(cfgDir, "rworker", "config.json");
+    const xdgLaunch = {
+      ...launch,
+      env: { ...launch.env, XDG_CONFIG_HOME: cfgDir },
+    };
+    const keyMissing = await getCatalogCacheKey({ scope: "global", launch: xdgLaunch });
+    await fs.mkdir(path.dirname(cfgPath), { recursive: true });
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({ options: { models: [{ id: "m1", label: "M1" }], apiKey: secret } }),
+    );
+    const keyV1 = await getCatalogCacheKey({ scope: "global", launch: xdgLaunch });
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({ options: { models: [{ id: "m2", label: "M2" }] } }),
+    );
+    const keyV2 = await getCatalogCacheKey({ scope: "global", launch: xdgLaunch });
+    assert.ok(keyMissing && keyV1 && keyV2);
+    assert.equal(keyV1.includes(secret), false);
+    assert.notEqual(keyMissing, keyV1);
+    assert.notEqual(keyV1, keyV2);
+  } finally {
+    await fs.rm(cfgDir, { recursive: true, force: true });
+  }
 });
 
 test("status probes the catalog CLI with the effective launch and sanitizes failures", async () => {
@@ -146,6 +174,14 @@ test("status probes the catalog CLI with the effective launch and sanitizes fail
   assert.equal(calls[1].command, "/custom/rworker");
   assert.deepEqual(calls[1].args, ["catalog"]);
   assert.deepEqual(calls[1].env, launch.env);
+
+  // `--config` from launch.args is forwarded to `rworker catalog`.
+  const launchWithConfig = {
+    ...launch,
+    args: ["serve", "--stdio", "--config", "/tmp/custom-rworker.json"],
+  };
+  assert.deepEqual(await status({ launch: launchWithConfig }), { available: true });
+  assert.deepEqual(calls[2].args, ["catalog", "--config", "/tmp/custom-rworker.json"]);
 
   response = async () => ({ stdout: "not json", stderr: "" });
   let result = await status({ launch });

@@ -151,13 +151,20 @@ pub async fn execute_tool_batch(
                 .iter()
                 .map(|&idx| execute_single_call(&prepared[idx], ctx));
             let results = join_all(futs).await;
-            for (idx, (mut output, interrupt)) in indices.into_iter().zip(results) {
+            for (idx, (mut output, interrupt, effective_override)) in
+                indices.into_iter().zip(results)
+            {
                 if interrupt {
                     interrupted_by_user = true;
                 }
                 let p = &prepared[idx];
                 if !ctx.cancel.is_cancelled()
-                    && circuit_breaker.record(&p.call.name, &p.call.arguments_raw, output.is_error)
+                    && circuit_breaker.record_effective(
+                        &p.call.name,
+                        &p.call.arguments_raw,
+                        effective_override.as_ref(),
+                        output.is_error,
+                    )
                 {
                     output.content.push('\n');
                     output.content.push_str(CircuitBreaker::MESSAGE);
@@ -187,12 +194,18 @@ pub async fn execute_tool_batch(
                     continue;
                 }
                 let p = &prepared[idx];
-                let (mut output, interrupt) = execute_single_call(p, ctx).await;
+                let (mut output, interrupt, effective_override) =
+                    execute_single_call(p, ctx).await;
                 if interrupt {
                     interrupted_by_user = true;
                 }
                 if !ctx.cancel.is_cancelled()
-                    && circuit_breaker.record(&p.call.name, &p.call.arguments_raw, output.is_error)
+                    && circuit_breaker.record_effective(
+                        &p.call.name,
+                        &p.call.arguments_raw,
+                        effective_override.as_ref(),
+                        output.is_error,
+                    )
                 {
                     output.content.push('\n');
                     output.content.push_str(CircuitBreaker::MESSAGE);
@@ -266,7 +279,7 @@ fn decode_call_input(call: &ToolCall) -> Value {
 async fn execute_single_call(
     prepared: &PreparedCall,
     ctx: &BatchContext,
-) -> (ToolCallOutput, bool) {
+) -> (ToolCallOutput, bool, Option<Value>) {
     let mut call = prepared.call.clone();
     let mut input_value = prepared.parsed_input.clone();
     let outcome = evaluate_approval(
@@ -299,6 +312,7 @@ async fn execute_single_call(
                     spill_path: None,
                 },
                 false,
+                call.override_input,
             );
         }
         ApprovalOutcome::Ask => {
@@ -346,6 +360,7 @@ async fn execute_single_call(
                             spill_path: None,
                         },
                         false,
+                        call.override_input,
                     );
                 }
                 res = rx => res,
@@ -370,6 +385,7 @@ async fn execute_single_call(
                         spill_path: None,
                     },
                     false,
+                    call.override_input,
                 );
             };
 
@@ -405,6 +421,7 @@ async fn execute_single_call(
                             spill_path: None,
                         },
                         resolution.interrupt,
+                        call.override_input,
                     );
                 }
             }
@@ -542,6 +559,8 @@ async fn execute_single_call(
                     input: input_value.clone(),
                     output: json!({ "error": err.message.to_string() }),
                 },
+                truncated: false,
+                spill_path: None,
             },
         };
         let spill = truncate_and_spill(
@@ -566,6 +585,8 @@ async fn execute_single_call(
             output: spill.content,
             is_error: raw_result.is_error,
             detail,
+            truncated: spill.truncated,
+            spill_path: path_str.clone(),
         };
         (final_result, spill.truncated, path_str)
     } else {
@@ -578,10 +599,12 @@ async fn execute_single_call(
             progress: progress_sink,
         };
         let res = ctx.builtin.execute(&call, &exec_ctx).await;
-        // BuiltInToolRegistry already calls truncate_and_spill internally; avoid
-        // re-spilling (which would overwrite the full log file).
-        let (is_trunc, spill_path) =
-            detect_builtin_spill(&res.output, &ctx.spill.spill_root_dir, &call.call_id);
+        // BuiltInToolRegistry populates structured truncated/spill_path directly.
+        let (is_trunc, spill_path) = if res.truncated || res.spill_path.is_some() {
+            (res.truncated, res.spill_path.clone())
+        } else {
+            detect_builtin_spill(&res.output, &ctx.spill.spill_root_dir, &call.call_id)
+        };
         (res, is_trunc, spill_path)
     };
 
@@ -631,6 +654,7 @@ async fn execute_single_call(
             spill_path,
         },
         false,
+        call.override_input,
     )
 }
 
@@ -694,7 +718,19 @@ pub fn detect_builtin_spill(
     const MID: &str = " chars omitted; full output saved to ";
     const SUFFIX: &str = " lines total)] ...\n";
 
-    let expected_name = format!("{}.log", call_id.replace(['/', '\\', '\0'], "_"));
+    let cleaned: String = call_id
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    let expected_name = if trimmed.is_empty() {
+        "_.log".to_string()
+    } else {
+        format!("{trimmed}.log")
+    };
     let mut search_from = 0usize;
     while let Some(rel) = output[search_from..].find(PREFIX) {
         let start = search_from + rel;

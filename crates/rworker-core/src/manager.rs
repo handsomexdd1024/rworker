@@ -160,8 +160,14 @@ impl RuntimeManager {
                     .lock()
                     .expect("models lock")
                     .clone();
-                let catalog = build_catalog(&self.overrides, &extras);
-                let _ = self.tx.send(IpcOutbound::Catalog { request_id, catalog });
+                match build_catalog(&self.overrides, &extras) {
+                    Ok(catalog) => {
+                        let _ = self.tx.send(IpcOutbound::Catalog { request_id, catalog });
+                    }
+                    Err(err) => {
+                        self.send_failed(request_id, "catalog_failed", err.to_string());
+                    }
+                }
             }
             IpcRequest::SessionsList {
                 request_id,

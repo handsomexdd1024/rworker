@@ -50,10 +50,14 @@ const BASE_MODELS = [
     description: "OpenAI Responses compatible model",
     contextWindowMaxTokens: 256000,
   },
+];
+
+const ANTHROPIC_MODELS = [
   {
     id: "anthropic/claude-sonnet-4",
-    label: "Anthropic Claude (must be excluded)",
-    description: "Not an OpenAI Responses model",
+    label: "Anthropic Claude Sonnet 4",
+    description: "Anthropic Messages model",
+    contextWindowMaxTokens: 200000,
   },
 ];
 
@@ -140,8 +144,12 @@ function configFor(session) {
 }
 
 function catalogPayload() {
+  const models =
+    process.env.MOCK_CATALOG_ANTHROPIC === "1"
+      ? [...BASE_MODELS, ...ANTHROPIC_MODELS]
+      : BASE_MODELS;
   return {
-    models: BASE_MODELS,
+    models,
     modes: BASE_MODES,
     thinkingOptions: BASE_THINKING,
     defaultModel: "byr/deepseek-v4.1-flash-coder",

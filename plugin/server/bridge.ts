@@ -1,4 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { PROVIDER_PROTOCOL_VERSION } from "@getpaseo/plugin/server/provider";
 import type { IpcFrame } from "./mapping.js";
@@ -33,6 +35,34 @@ function describeExit(code: number | null, signal: NodeJS.Signals | null): strin
   return `rworker serve --stdio exited unexpectedly (code=${code === null ? "null" : String(code)}, signal=${signal ?? "null"})`;
 }
 
+async function statExecutable(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const candidates: string[] = [];
+  if (command.includes("/") || command.includes(path.sep)) {
+    candidates.push(command);
+  } else {
+    const pathEnv = env.PATH ?? process.env.PATH ?? "";
+    for (const dir of pathEnv.split(path.delimiter)) {
+      if (dir.length > 0) {
+        candidates.push(path.join(dir, command));
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const info = await fs.stat(candidate);
+      if (info.isFile()) {
+        return `${candidate}:${info.size}:${info.mtimeMs}`;
+      }
+    } catch {
+      // Try next PATH entry.
+    }
+  }
+  return null;
+}
+
 /**
  * Owns the single long-lived `rworker serve --stdio` child process for one ProviderConnection.
  *
@@ -50,9 +80,11 @@ export class RworkerBridge {
   private closed = false;
   private stdoutBuffer = "";
   private starting: Promise<void> | null = null;
+  private restarting: Promise<void> | null = null;
   private initWaiter: InitWaiter | null = null;
   private readonly failedGenerations = new Set<number>();
   private closePromise: Promise<void> | null = null;
+  private spawnedBinaryFingerprint: string | null = null;
 
   constructor(options: RworkerBridgeOptions) {
     this.options = options;
@@ -93,6 +125,64 @@ export class RworkerBridge {
     }
   }
 
+  /** Returns true if the executable on disk differs from when the active child was spawned. */
+  async hasBinaryChanged(): Promise<boolean> {
+    if (this.closed || this.child === null || !this.initialized) {
+      return false;
+    }
+    if (this.spawnedBinaryFingerprint === null) {
+      return false;
+    }
+    const current = await statExecutable(this.options.command, this.options.env);
+    return current !== null && current !== this.spawnedBinaryFingerprint;
+  }
+
+  /** Cleanly recycles the child process without emitting runtime failure events. */
+  async restart(): Promise<void> {
+    if (this.closed) {
+      throw new Error("rworker bridge is closed");
+    }
+    if (this.restarting !== null) {
+      await this.restarting;
+      return;
+    }
+    const pending = this.restartInternal();
+    this.restarting = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.restarting === pending) {
+        this.restarting = null;
+      }
+    }
+  }
+
+  private async restartInternal(): Promise<void> {
+    if (this.starting !== null) {
+      await this.starting.catch(() => {});
+    }
+    if (this.closed) {
+      return;
+    }
+    const oldChild = this.child;
+    const wasInitialized = this.initialized;
+    // Advance generation before stopping so exit/EOF on oldChild is ignored.
+    this.currentGeneration = ++this.generationCounter;
+    this.child = null;
+    this.initialized = false;
+    this.stdoutBuffer = "";
+    this.spawnedBinaryFingerprint = null;
+    const waiter = this.initWaiter;
+    this.initWaiter = null;
+    if (waiter) {
+      waiter.reject(new Error("rworker bridge restarting"));
+    }
+    if (oldChild !== null) {
+      await this.stopChild(oldChild, wasInitialized);
+    }
+    await this.ensureRunning();
+  }
+
   private async startOnce(): Promise<void> {
     if (this.closed) {
       throw new Error("rworker bridge is closed");
@@ -101,6 +191,10 @@ export class RworkerBridge {
     this.currentGeneration = generation;
     this.stdoutBuffer = "";
     this.initialized = false;
+    this.spawnedBinaryFingerprint = await statExecutable(
+      this.options.command,
+      this.options.env,
+    );
 
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -349,6 +443,13 @@ export class RworkerBridge {
     if (child === null) {
       return;
     }
+    await this.stopChild(child, wasInitialized);
+  }
+
+  private async stopChild(
+    child: ChildProcessWithoutNullStreams,
+    wasInitialized: boolean,
+  ): Promise<void> {
     try {
       if (wasInitialized && !child.stdin.destroyed && !child.stdin.writableEnded) {
         child.stdin.write(`${JSON.stringify({ type: "shutdown" })}\n`);

@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::error::WireError;
-use crate::ipc::{IpcMode, IpcModel, IpcThinkingOption};
+use crate::ipc::{IpcMode, IpcThinkingOption};
 use crate::validate::validate_http_url;
 
 pub const DEFAULT_UPSTREAM_BASE_URL: &str = "https://llmgw.byr.ink";
@@ -10,13 +12,28 @@ pub const DEFAULT_BILI_PROXY_URL: &str = "http://127.0.0.1:8787";
 pub const DEFAULT_MODEL_ID: &str = "byr/deepseek-v4.1-flash-coder";
 pub const DEFAULT_MODE_ID: &str = "ask";
 pub const DEFAULT_THINKING_OPTION_ID: &str = "medium";
+pub const CONFIG_FILE_NAME: &str = "config.json";
 
-/// OpenAI-compatible wire protocol used for model requests.
+/// Wire protocol used for model requests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProtocol {
     #[default]
     Responses,
     ChatCompletions,
+    AnthropicMessages,
+}
+
+impl Serialize for ApiProtocol {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiProtocol {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 impl ApiProtocol {
@@ -24,13 +41,15 @@ impl ApiProtocol {
         match self {
             Self::Responses => "responses",
             Self::ChatCompletions => "chat-completions",
+            Self::AnthropicMessages => "anthropic-messages",
         }
     }
 
-    const fn endpoint_path(self) -> &'static str {
+    pub const fn endpoint_path(self) -> &'static str {
         match self {
             Self::Responses => "/v1/responses",
             Self::ChatCompletions => "/v1/chat/completions",
+            Self::AnthropicMessages => "/v1/messages",
         }
     }
 }
@@ -43,11 +62,30 @@ impl FromStr for ApiProtocol {
         match normalized.as_str() {
             "responses" => Ok(Self::Responses),
             "chat" | "chat-completions" | "chatcompletions" => Ok(Self::ChatCompletions),
+            "anthropic" | "anthropic-messages" | "messages" => Ok(Self::AnthropicMessages),
             _ => Err(format!(
-                "unsupported API protocol '{}': expected responses or chat-completions",
+                "unsupported API protocol '{}': expected responses, chat-completions, or anthropic-messages",
                 raw.trim()
             )),
         }
+    }
+}
+
+/// Canonicalizes a reasoning effort (or legacy thinking option id) to the
+/// values accepted by OpenAI reasoning efforts and Anthropic adaptive effort.
+///
+/// Returns `None` for unknown values. `"off"` and empty strings normalize to
+/// `"none"` for backwards compatibility with older option ids.
+pub fn canonical_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "off" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
     }
 }
 
@@ -60,6 +98,8 @@ pub fn default_thinking_options() -> Vec<IpcThinkingOption> {
             description: None,
             is_default: None,
             metadata: None,
+            effort: Some("none".to_string()),
+            budget_tokens: None,
         },
         IpcThinkingOption {
             id: "low".to_string(),
@@ -67,6 +107,8 @@ pub fn default_thinking_options() -> Vec<IpcThinkingOption> {
             description: None,
             is_default: None,
             metadata: None,
+            effort: Some("low".to_string()),
+            budget_tokens: None,
         },
         IpcThinkingOption {
             id: "medium".to_string(),
@@ -74,6 +116,8 @@ pub fn default_thinking_options() -> Vec<IpcThinkingOption> {
             description: None,
             is_default: Some(true),
             metadata: None,
+            effort: Some("medium".to_string()),
+            budget_tokens: None,
         },
         IpcThinkingOption {
             id: "high".to_string(),
@@ -81,6 +125,8 @@ pub fn default_thinking_options() -> Vec<IpcThinkingOption> {
             description: None,
             is_default: None,
             metadata: None,
+            effort: Some("high".to_string()),
+            budget_tokens: None,
         },
         IpcThinkingOption {
             id: "xhigh".to_string(),
@@ -88,60 +134,9 @@ pub fn default_thinking_options() -> Vec<IpcThinkingOption> {
             description: None,
             is_default: None,
             metadata: None,
+            effort: Some("xhigh".to_string()),
+            budget_tokens: None,
         },
-    ]
-}
-
-fn build_model(id: &str, label: &str, context_window: u64, is_default: bool) -> IpcModel {
-    IpcModel {
-        id: id.to_string(),
-        aliases: None,
-        is_selectable: Some(true),
-        label: label.to_string(),
-        description: None,
-        is_default: if is_default { Some(true) } else { None },
-        metadata: None,
-        context_window_max_tokens: Some(context_window),
-        thinking_options: Some(default_thinking_options()),
-        default_thinking_option_id: Some(DEFAULT_THINKING_OPTION_ID.to_string()),
-    }
-}
-
-/// Default OpenAI Responses API model catalog (no Anthropic models).
-pub fn default_responses_models() -> Vec<IpcModel> {
-    vec![
-        build_model(
-            "byr/deepseek-v4.1-flash-coder",
-            "DeepSeek v4.1 Flash Coder",
-            128_000,
-            true,
-        ),
-        build_model(
-            "byr/deepseek-v4.1-flash-fast-coder",
-            "DeepSeek v4.1 Flash Fast Coder",
-            128_000,
-            false,
-        ),
-        build_model(
-            "byr/deepseek-v4.1-flash-research",
-            "DeepSeek v4.1 Flash Research",
-            128_000,
-            false,
-        ),
-        build_model(
-            "byr/deepseek-v4.1-flash-fast-builder",
-            "DeepSeek v4.1 Flash Fast Builder",
-            128_000,
-            false,
-        ),
-        build_model(
-            "byr/deepseek-v4.1-flash-fast-integrator",
-            "DeepSeek v4.1 Flash Fast Integrator",
-            128_000,
-            false,
-        ),
-        build_model("byr/kimi-k3.1-pro", "Kimi K3.1 Pro", 256_000, false),
-        build_model("byr/qwen3.8-flash", "Qwen 3.8 Flash", 128_000, false),
     ]
 }
 
@@ -183,15 +178,18 @@ fn normalize_upstream_base(raw: &str, protocol: ApiProtocol) -> Result<String, W
     validate_http_url(raw)?;
     let mut base = raw.trim().trim_end_matches('/');
     let selected_suffix = protocol.endpoint_path();
-    let other_suffix = match protocol {
-        ApiProtocol::Responses => ApiProtocol::ChatCompletions.endpoint_path(),
-        ApiProtocol::ChatCompletions => ApiProtocol::Responses.endpoint_path(),
-    };
-    if base.ends_with(other_suffix) {
-        return Err(WireError::InvalidUrl(format!(
-            "upstream ends with {other_suffix}, which is incompatible with apiProtocol '{}'",
-            protocol.as_str()
-        )));
+    for other in [
+        ApiProtocol::Responses,
+        ApiProtocol::ChatCompletions,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        let other_suffix = other.endpoint_path();
+        if other != protocol && base.ends_with(other_suffix) {
+            return Err(WireError::InvalidUrl(format!(
+                "upstream ends with {other_suffix}, which is incompatible with apiProtocol '{}'",
+                protocol.as_str()
+            )));
+        }
     }
     if let Some(stripped) = base.strip_suffix(selected_suffix) {
         base = stripped.trim_end_matches('/');
@@ -246,6 +244,14 @@ pub fn resolve_chat_completions_endpoint(
     resolve_api_endpoint(upstream, bili, ApiProtocol::ChatCompletions)
 }
 
+/// Resolves an Anthropic Messages endpoint.
+pub fn resolve_anthropic_messages_endpoint(
+    upstream: &str,
+    bili: Option<&str>,
+) -> Result<String, WireError> {
+    resolve_api_endpoint(upstream, bili, ApiProtocol::AnthropicMessages)
+}
+
 /// Returns true if `url` targets a loopback host (`localhost`, `127.0.0.0/8`, or `::1`).
 pub fn is_loopback_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -276,29 +282,56 @@ pub fn is_loopback_url(url: &str) -> bool {
     false
 }
 
-/// Returns the default directory for append-only session JSONL transcripts.
-pub fn default_transcripts_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("rworker").join("transcripts");
-        }
+fn absolute_env_path(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    if raw.is_empty() {
+        return None;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("rworker")
-                .join("transcripts");
-        }
+    let path = PathBuf::from(raw);
+    // XDG Base Directory specification: relative paths in XDG_* variables
+    // must be ignored.
+    path.is_absolute().then_some(path)
+}
+
+/// Returns the default XDG configuration directory for rworker:
+/// `$XDG_CONFIG_HOME/rworker` (when absolute), otherwise
+/// `$HOME/.config/rworker` (or `%APPDATA%\rworker` on Windows).
+pub fn default_config_dir() -> PathBuf {
+    if let Some(xdg) = absolute_env_path("XDG_CONFIG_HOME") {
+        return xdg.join("rworker");
+    }
+    if let Some(home) = absolute_env_path("HOME") {
+        return home.join(".config").join("rworker");
     }
     #[cfg(windows)]
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        if !local_app_data.trim().is_empty() {
-            return PathBuf::from(local_app_data)
-                .join("rworker")
-                .join("transcripts");
-        }
+    if let Some(app_data) = absolute_env_path("APPDATA") {
+        return app_data.join("rworker");
+    }
+    std::env::temp_dir().join("rworker").join("config")
+}
+
+/// Returns the default XDG config file path:
+/// `$XDG_CONFIG_HOME/rworker/config.json`, falling back to
+/// `$HOME/.config/rworker/config.json`.
+pub fn default_config_file() -> PathBuf {
+    default_config_dir().join(CONFIG_FILE_NAME)
+}
+
+/// Returns the default directory for append-only session JSONL transcripts.
+pub fn default_transcripts_dir() -> PathBuf {
+    if let Some(xdg) = absolute_env_path("XDG_DATA_HOME") {
+        return xdg.join("rworker").join("transcripts");
+    }
+    if let Some(home) = absolute_env_path("HOME") {
+        return home
+            .join(".local")
+            .join("share")
+            .join("rworker")
+            .join("transcripts");
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = absolute_env_path("LOCALAPPDATA") {
+        return local_app_data.join("rworker").join("transcripts");
     }
     std::env::temp_dir().join("rworker").join("transcripts")
 }

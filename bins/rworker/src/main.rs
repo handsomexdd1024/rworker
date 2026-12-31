@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use rworker_wire::{default_transcripts_dir, ApiProtocol};
+use rworker_wire::{default_config_file, default_transcripts_dir, ApiProtocol};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "rworker",
     version,
-    about = "Native OpenAI Responses/Chat Completions harness and Paseo runtime"
+    about = "Native OpenAI Responses, Chat Completions, and Anthropic Messages harness and Paseo runtime"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,7 +29,7 @@ enum Command {
     Serve(ServeArgs),
     /// Execute a headless single/multi-step tool turn for debugging and smoke checks.
     Exec(ExecArgs),
-    /// Print the available OpenAI Responses model catalog as JSON.
+    /// Print the available model catalog as JSON.
     Catalog(CatalogArgs),
     /// Check bili proxy reachability, resolved endpoints, and redacted environment.
     Doctor(DoctorArgs),
@@ -45,7 +45,7 @@ struct ServeArgs {
     #[arg(long)]
     upstream: Option<String>,
 
-    /// Select OpenAI wire protocol (responses or chat-completions).
+    /// Select wire protocol (responses, chat-completions, or anthropic-messages; aliases: chat, anthropic, messages).
     #[arg(long)]
     api_protocol: Option<ApiProtocol>,
 
@@ -60,6 +60,10 @@ struct ServeArgs {
     /// Override transcripts storage directory.
     #[arg(long, env = "RWORKER_TRANSCRIPTS_DIR")]
     transcripts_dir: Option<PathBuf>,
+
+    /// Override rworker XDG config file path (defaults to ~/.config/rworker/config.json).
+    #[arg(long, env = "RWORKER_CONFIG")]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -76,7 +80,7 @@ struct ExecArgs {
     #[arg(long)]
     upstream: Option<String>,
 
-    /// Select OpenAI wire protocol (responses or chat-completions).
+    /// Select wire protocol (responses, chat-completions, or anthropic-messages; aliases: chat, anthropic, messages).
     #[arg(long)]
     api_protocol: Option<ApiProtocol>,
 
@@ -104,6 +108,10 @@ struct ExecArgs {
     #[arg(long)]
     json: bool,
 
+    /// Override rworker XDG config file path (defaults to ~/.config/rworker/config.json).
+    #[arg(long, env = "RWORKER_CONFIG")]
+    config: Option<PathBuf>,
+
     /// Prompt text passed via flag (alternative to positional PROMPT or stdin).
     #[arg(short = 'p', long = "prompt", conflicts_with = "prompt_arg")]
     prompt_flag: Option<String>,
@@ -122,6 +130,10 @@ struct CatalogArgs {
     /// Optional workspace path reserved for future catalog context.
     #[arg(long)]
     cwd: Option<PathBuf>,
+
+    /// Override rworker XDG config file path (defaults to ~/.config/rworker/config.json).
+    #[arg(long, env = "RWORKER_CONFIG")]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -130,13 +142,17 @@ struct DoctorArgs {
     #[arg(long)]
     upstream: Option<String>,
 
-    /// Select OpenAI wire protocol (responses or chat-completions) for diagnostics.
+    /// Select wire protocol (responses, chat-completions, or anthropic-messages; aliases: chat, anthropic, messages) for diagnostics.
     #[arg(long)]
     api_protocol: Option<ApiProtocol>,
 
     /// Override bili proxy URL (pass "off" or "false" to disable).
     #[arg(long)]
     bili: Option<String>,
+
+    /// Override rworker XDG config file path (defaults to ~/.config/rworker/config.json).
+    #[arg(long, env = "RWORKER_CONFIG")]
+    config: Option<PathBuf>,
 
     /// Emit structured JSON diagnostics.
     #[arg(long)]
@@ -164,11 +180,13 @@ async fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let transcripts_dir = args.transcripts_dir.unwrap_or_else(default_transcripts_dir);
+            let config_file = args.config.unwrap_or_else(default_config_file);
             serve::run_serve_stdio(serve::ServeOptions {
                 upstream: args.upstream,
                 bili: args.bili,
                 api_protocol: args.api_protocol,
                 model: args.model,
+                config_file,
                 transcripts_dir,
             })
             .await

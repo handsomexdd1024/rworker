@@ -44,7 +44,7 @@ const FULL_OPEN_CONFIG: ProviderSessionConfig = {
   toolPolicy: {
     preapproved: [{ kind: "mcp", server: "remoteHttp", tool: "search" }],
   },
-  model: "byr/deepseek-v4.1-flash-coder",
+  model: "anthropic/claude-sonnet-4",
   mode: "code",
   thinkingOption: "high",
   settings: {
@@ -53,7 +53,8 @@ const FULL_OPEN_CONFIG: ProviderSessionConfig = {
   },
   providerOptions: {
     appendSystemPrompt: "Follow the repo rules",
-    apiProtocol: "chat-completions",
+    apiProtocol: "anthropic-messages",
+    maxTokens: 20480,
     models: [
       {
         id: "byr/deepseek-v4.1-flash-coder",
@@ -65,6 +66,18 @@ const FULL_OPEN_CONFIG: ProviderSessionConfig = {
         label: "Custom Model",
         isSelectable: true,
         contextWindowMaxTokens: 512000,
+        apiProtocol: "anthropic-messages",
+        thinkingOptions: [
+          { id: "medium", label: "Medium", effort: "medium", isDefault: true },
+          { id: "budget-8k", label: "8K Budget", budgetTokens: 8192 },
+        ],
+        defaultThinkingOptionId: "medium",
+      },
+      {
+        id: "anthropic/claude-sonnet-4",
+        label: "Anthropic Claude Sonnet 4",
+        isSelectable: true,
+        contextWindowMaxTokens: 200000,
       },
     ],
     upstreamBaseUrl: "https://upstream.example/v1",
@@ -94,6 +107,7 @@ test("catalog and sessions list map through one shared mock child", async () => 
     const modelIds = catalogEvent.catalog.models.map((model) => model.id);
     assert.ok(modelIds.includes("byr/deepseek-v4.1-flash-coder"));
     assert.ok(modelIds.includes("byr/kimi-k3.1-pro"));
+    // The default catalog still excludes default Anthropic models.
     assert.equal(modelIds.some((id) => id.startsWith("anthropic")), false);
     assert.equal(catalogEvent.catalog.defaultModel, "byr/deepseek-v4.1-flash-coder");
     assert.equal(catalogEvent.catalog.defaultMode, "ask");
@@ -142,6 +156,33 @@ test("catalog and sessions list map through one shared mock child", async () => 
     assert.equal(sessionsFrame?.cwd, "/repo");
     assert.equal(sessionsFrame?.limit, 5);
 
+    assertValidProviderEvents(context.harness.events);
+  } finally {
+    await context.cleanup();
+  }
+});
+
+test("catalog maps Anthropic models through without filtering when runtime advertises them", async () => {
+  const context = await connectMock({ env: { MOCK_CATALOG_ANTHROPIC: "1" } });
+  try {
+    await context.connection.send({
+      type: "catalog",
+      requestId: "cat-anthropic",
+      cwd: "/repo",
+    });
+    const catalogEvent = await context.harness.waitForEvent(
+      (event) => event.type === "catalog" && event.requestId === "cat-anthropic",
+      "catalog event with anthropic model",
+    );
+    assert.equal(catalogEvent.type, "catalog");
+    if (catalogEvent.type !== "catalog") throw new Error("unreachable");
+    const anthropic = catalogEvent.catalog.models.find(
+      (model) => model.id === "anthropic/claude-sonnet-4",
+    );
+    assert.ok(anthropic);
+    assert.equal(anthropic?.label, "Anthropic Claude Sonnet 4");
+    assert.equal(anthropic?.contextWindowMaxTokens, 200000);
+    assert.equal(catalogEvent.catalog.defaultModel, "byr/deepseek-v4.1-flash-coder");
     assertValidProviderEvents(context.harness.events);
   } finally {
     await context.cleanup();
@@ -216,7 +257,7 @@ test("session.open maps full config, persistence, replay, and models overlay wit
     assert.ok(modelIds.includes("byr/deepseek-v4.1-flash-coder"));
     assert.ok(modelIds.includes("byr/kimi-k3.1-pro"));
     assert.ok(modelIds.includes("byr/custom-model"));
-    assert.equal(modelIds.some((id) => id.startsWith("anthropic")), false);
+    assert.ok(modelIds.includes("anthropic/claude-sonnet-4"));
     assert.equal(
       state.models.find((model) => model.id === "byr/deepseek-v4.1-flash-coder")?.label,
       "Overridden Flash Coder",
@@ -225,11 +266,18 @@ test("session.open maps full config, persistence, replay, and models overlay wit
       state.models.find((model) => model.id === "byr/custom-model")?.contextWindowMaxTokens,
       512000,
     );
-    assert.equal(state.model, "byr/deepseek-v4.1-flash-coder");
+    const customModelState = state.models.find((model) => model.id === "byr/custom-model");
+    assert.equal(customModelState?.defaultThinkingOptionId, "medium");
+    assert.deepEqual(customModelState?.thinkingOptions, [
+      { id: "medium", label: "Medium", isDefault: true },
+      { id: "budget-8k", label: "8K Budget" },
+    ]);
+    assert.equal(state.model, "anthropic/claude-sonnet-4");
     assert.equal(state.mode, "code");
     assert.equal(state.thinkingOption, "high");
     assert.equal(state.providerOptions?.customOption, "kept-value");
-    assert.equal(state.providerOptions?.apiProtocol, "chat-completions");
+    assert.equal(state.providerOptions?.apiProtocol, "anthropic-messages");
+    assert.equal(state.providerOptions?.maxTokens, 20480);
     assert.equal(state.providerOptions?.upstreamBaseUrl, "https://upstream.example/v1");
     assert.equal(state.providerOptions?.biliProxyUrl, "https://proxy.example/v1");
     assert.equal(state.providerOptions?.biliAttach, true);
@@ -286,7 +334,7 @@ test("session.open maps full config, persistence, replay, and models overlay wit
     assert.deepEqual(sentConfig.env, { FOO: "bar" });
     assert.equal(sentConfig.systemPrompt, "Base prompt");
     assert.equal(sentConfig.appendSystemPrompt, "Follow the repo rules");
-    assert.equal(sentConfig.model, "byr/deepseek-v4.1-flash-coder");
+    assert.equal(sentConfig.model, "anthropic/claude-sonnet-4");
     assert.equal(sentConfig.mode, "code");
     assert.equal(sentConfig.thinkingOption, "high");
     assert.equal(sentConfig.title, "Full config session");
@@ -296,12 +344,27 @@ test("session.open maps full config, persistence, replay, and models overlay wit
     assert.equal("appendSystemPrompt" in sentProviderOptions, false);
     assert.equal(sentProviderOptions.apiKey, "sk-test-secret-987654");
     assert.equal(sentProviderOptions.customOption, "kept-value");
-    assert.equal(sentProviderOptions.apiProtocol, "chat-completions");
+    assert.equal(sentProviderOptions.apiProtocol, "anthropic-messages");
+    assert.equal(sentProviderOptions.maxTokens, 20480);
     assert.equal(sentProviderOptions.upstreamBaseUrl, "https://upstream.example/v1");
     assert.equal(sentProviderOptions.biliProxyUrl, "https://proxy.example/v1");
     assert.equal(sentProviderOptions.biliAttach, true);
     const sentModels = asArray(sentProviderOptions.models);
-    assert.equal(sentModels.length, 2);
+    assert.equal(sentModels.length, 3);
+    assert.ok(
+      sentModels.some(
+        (model) => asRecord(model).id === "anthropic/claude-sonnet-4",
+      ),
+    );
+    const sentCustomModel = asRecord(
+      sentModels.find((model) => asRecord(model).id === "byr/custom-model"),
+    );
+    assert.equal(sentCustomModel.apiProtocol, "anthropic-messages");
+    assert.equal(sentCustomModel.defaultThinkingOptionId, "medium");
+    assert.deepEqual(sentCustomModel.thinkingOptions, [
+      { id: "medium", label: "Medium", effort: "medium", isDefault: true },
+      { id: "budget-8k", label: "8K Budget", budgetTokens: 8192 },
+    ]);
     assert.deepEqual(sentConfig.toolPolicy, {
       preapproved: [{ kind: "mcp", server: "remoteHttp", tool: "search" }],
     });
@@ -570,22 +633,52 @@ test("configure forwards JSON null resets, overlay updates, rollback on failure,
       sessionId: "s1",
       changes: {
         providerOptions: {
-          models: [{ id: "anthropic/claude-sonnet-4", label: "No Anthropic" }],
+          models: [{ id: "anthropic/claude-sonnet-4", label: "Anthropic Sonnet" }],
+          apiProtocol: "anthropic-messages",
+          maxTokens: 16384,
         },
       },
     });
-    const anthropicFailure = await context.harness.waitForEvent(
+    await context.harness.waitForEvent(
       (event) =>
-        event.type === "request.failed" && event.requestId === "cfg-anthropic-model",
-      "request.failed for anthropic model",
+        event.type === "request.completed" && event.requestId === "cfg-anthropic-model",
+      "request.completed for anthropic model",
     );
-    assert.equal(anthropicFailure.type, "request.failed");
-    if (anthropicFailure.type !== "request.failed") throw new Error("unreachable");
-    assert.equal(anthropicFailure.error.code, "unsupported_model");
+    const anthropicFrame = (await loggedFrames(context.logPath)).find(
+      (frame) =>
+        frame.type === "session.configure" && frame.requestId === "cfg-anthropic-model",
+    );
+    assert.ok(anthropicFrame);
+    const anthropicOptions = asRecord(asRecord(anthropicFrame?.changes).providerOptions);
+    assert.equal(anthropicOptions.apiProtocol, "anthropic-messages");
+    assert.equal(anthropicOptions.maxTokens, 16384);
+    assert.equal(
+      asArray(anthropicOptions.models).some(
+        (model) => asRecord(model).id === "anthropic/claude-sonnet-4",
+      ),
+      true,
+    );
+    const afterAnthropic = configEvents().at(-1);
+    assert.ok(afterAnthropic);
+    assert.ok(
+      afterAnthropic.config.models.some(
+        (model) => model.id === "anthropic/claude-sonnet-4",
+      ),
+    );
+    assert.equal(afterAnthropic.config.providerOptions?.apiProtocol, "anthropic-messages");
+    assert.equal(afterAnthropic.config.providerOptions?.maxTokens, 16384);
+    assert.equal(afterAnthropic.config.providerOptions?.apiKey, undefined);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        afterAnthropic.config.providerOptions ?? {},
+        "apiKey",
+      ),
+      false,
+    );
     assert.equal(
       (await loggedFrames(context.logPath)).filter((frame) => frame.type === "session.configure")
         .length,
-      configureFrameCount,
+      configureFrameCount + 1,
     );
 
     const serializedEvents = JSON.stringify(context.harness.events);
@@ -640,7 +733,7 @@ test("session.open and configure reject invalid appendSystemPrompt, persistence,
       sessionId: "bad-model",
       config: {
         ...FULL_OPEN_CONFIG,
-        providerOptions: { models: [{ id: "anthropic", label: "Anthropic" }] },
+        providerOptions: { models: [{ id: "anthropic/claude-sonnet-4" }] },
       },
       history: "skip",
     });
@@ -650,7 +743,7 @@ test("session.open and configure reject invalid appendSystemPrompt, persistence,
     );
     assert.equal(badModel.type, "request.failed");
     if (badModel.type !== "request.failed") throw new Error("unreachable");
-    assert.equal(badModel.error.code, "unsupported_model");
+    assert.equal(badModel.error.code, "invalid_models");
 
     await context.connection.send({
       type: "session.open",

@@ -10,15 +10,17 @@ use futures::future::BoxFuture;
 use futures::{stream, Stream};
 use rworker_core::batch::detect_builtin_spill;
 use rworker_core::{
-    resolve_endpoint_config, LlmDriverFactory, ResolvedEndpointConfig, RuntimeHub,
-    RuntimeOverrides, SessionMetricsState,
+    extract_provider_models_overlay, parse_models_value, resolve_endpoint_config,
+    resolve_endpoint_config_with_model, LlmDriverFactory, ResolvedEndpointConfig, RuntimeHub,
+    RuntimeOverrides, SessionMetricsState, SessionSettings,
 };
 use rworker_llm::{LlmDriver, LlmError, LlmRequest, LlmStreamEvent};
 use rworker_wire::{
-    ApiProtocol, AssistantItem, HistoryReplayMode, IpcContentBlock, IpcMcpServerConfig, IpcOutbound,
-    IpcPersistence, IpcPersistenceData, IpcPromptInput, IpcPromptResult, IpcRequest,
-    IpcSessionConfig, IpcTimelineItem, IpcToolCallDetail, NormalizedUsage, SessionEventPayload,
-    SessionHeader, TranscriptRecord, TurnEntry, UserContentPart, IPC_PROTOCOL_VERSION,
+    ApiProtocol, AssistantItem, HistoryReplayMode, IpcConfigChanges, IpcContentBlock,
+    IpcMcpServerConfig, IpcOutbound, IpcPersistence, IpcPersistenceData, IpcPromptInput,
+    IpcPromptResult, IpcRequest, IpcSessionConfig, IpcTimelineItem, IpcToolCallDetail,
+    NullablePatch, NormalizedUsage, SessionEventPayload, SessionHeader, TranscriptRecord,
+    TurnEntry, UserContentPart, IPC_PROTOCOL_VERSION,
 };
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -1479,6 +1481,7 @@ fn api_protocol_resolution_precedence_and_validation() {
     for (cli_protocol, options, env) in [
         (ApiProtocol::Responses, &provider_chat, &chat_env),
         (ApiProtocol::ChatCompletions, &provider_responses, &responses_env),
+        (ApiProtocol::AnthropicMessages, &provider_chat, &chat_env),
     ] {
         let endpoint = resolve_endpoint_config(
             &RuntimeOverrides {
@@ -1492,14 +1495,37 @@ fn api_protocol_resolution_precedence_and_validation() {
         assert_eq!(endpoint.api_protocol, cli_protocol);
     }
 
-    let invalid_value = BTreeMap::from([("apiProtocol".to_string(), json!("messages"))]);
+    let provider_messages_alias = BTreeMap::from([("apiProtocol".to_string(), json!("messages"))]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &provider_messages_alias,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+
+    let anthropic_env = BTreeMap::from([(
+        "RWORKER_API_PROTOCOL".to_string(),
+        "anthropic".to_string(),
+    )]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &BTreeMap::new(),
+        &anthropic_env,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+
+    let invalid_value = BTreeMap::from([("apiProtocol".to_string(), json!("bogus-protocol"))]);
     let error = resolve_endpoint_config(
         &RuntimeOverrides::default(),
         &invalid_value,
         &BTreeMap::new(),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("unsupported API protocol 'messages'"));
+    assert!(error
+        .to_string()
+        .contains("unsupported API protocol 'bogus-protocol'"));
 
     let invalid_type = BTreeMap::from([("apiProtocol".to_string(), json!(42))]);
     let error = resolve_endpoint_config(
@@ -1535,6 +1561,729 @@ fn api_protocol_resolution_precedence_and_validation() {
     )
     .unwrap();
     assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
+}
+
+#[test]
+fn anthropic_protocol_env_fallback_max_tokens_and_model_acceptance() {
+    // Anthropic-only env fallback: tiered between RWORKER_* and OPENAI_*.
+    let anthropic_opts = BTreeMap::from([(
+        "apiProtocol".to_string(),
+        json!("anthropic-messages"),
+    )]);
+    let env_all = BTreeMap::from([
+        (
+            "RWORKER_UPSTREAM_URL".to_string(),
+            "https://rw.example/v1".to_string(),
+        ),
+        (
+            "ANTHROPIC_BASE_URL".to_string(),
+            "https://anthropic.example".to_string(),
+        ),
+        (
+            "OPENAI_BASE_URL".to_string(),
+            "https://openai.example/v1".to_string(),
+        ),
+        ("RWORKER_API_KEY".to_string(), "rw-key".to_string()),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "anthropic-key".to_string(),
+        ),
+        ("OPENAI_API_KEY".to_string(), "openai-key".to_string()),
+    ]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &anthropic_opts,
+        &env_all,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+    assert_eq!(endpoint.upstream_base_url, "https://rw.example/v1");
+    assert_eq!(endpoint.api_key.as_deref(), Some("rw-key"));
+
+    let env_anthropic_vs_openai = BTreeMap::from([
+        (
+            "ANTHROPIC_BASE_URL".to_string(),
+            "https://anthropic.example".to_string(),
+        ),
+        (
+            "OPENAI_BASE_URL".to_string(),
+            "https://openai.example/v1".to_string(),
+        ),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "anthropic-key".to_string(),
+        ),
+        ("OPENAI_API_KEY".to_string(), "openai-key".to_string()),
+    ]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &anthropic_opts,
+        &env_anthropic_vs_openai,
+    )
+    .unwrap();
+    assert_eq!(endpoint.upstream_base_url, "https://anthropic.example");
+    assert_eq!(endpoint.api_key.as_deref(), Some("anthropic-key"));
+
+    // OpenAI protocols ignore ANTHROPIC_* and keep the original fallback order.
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &BTreeMap::new(),
+        &env_anthropic_vs_openai,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::Responses);
+    assert_eq!(endpoint.upstream_base_url, "https://openai.example/v1");
+    assert_eq!(endpoint.api_key.as_deref(), Some("openai-key"));
+
+    // Provider overrides win over all env fallbacks.
+    let provider_opts = BTreeMap::from([
+        ("apiProtocol".to_string(), json!("anthropic-messages")),
+        ("upstreamBaseUrl".to_string(), json!("https://provider.example")),
+        ("apiKey".to_string(), json!("provider-key")),
+        ("maxTokens".to_string(), json!(20_480)),
+    ]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &provider_opts,
+        &env_all,
+    )
+    .unwrap();
+    assert_eq!(endpoint.upstream_base_url, "https://provider.example");
+    assert_eq!(endpoint.api_key.as_deref(), Some("provider-key"));
+    assert_eq!(endpoint.max_tokens, Some(20_480));
+
+    // maxTokens parsing and validation.
+    let with_max = |value: Value| {
+        BTreeMap::from([
+            ("apiProtocol".to_string(), json!("anthropic-messages")),
+            ("maxTokens".to_string(), value),
+        ])
+    };
+    let plain_opts = anthropic_opts.clone();
+    assert_eq!(
+        resolve_endpoint_config(&RuntimeOverrides::default(), &plain_opts, &BTreeMap::new())
+            .unwrap()
+            .max_tokens,
+        None
+    );
+    assert_eq!(
+        resolve_endpoint_config(
+            &RuntimeOverrides::default(),
+            &with_max(Value::Null),
+            &BTreeMap::new()
+        )
+        .unwrap()
+        .max_tokens,
+        None
+    );
+    assert_eq!(
+        resolve_endpoint_config(
+            &RuntimeOverrides::default(),
+            &with_max(json!(1)),
+            &BTreeMap::new()
+        )
+        .unwrap()
+        .max_tokens,
+        Some(1)
+    );
+    assert_eq!(
+        resolve_endpoint_config(
+            &RuntimeOverrides::default(),
+            &with_max(json!(u32::MAX)),
+            &BTreeMap::new()
+        )
+        .unwrap()
+        .max_tokens,
+        Some(u32::MAX)
+    );
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(4_294_967_296u64),
+        json!("1024"),
+        json!(true),
+        json!([]),
+        json!({}),
+    ] {
+        let error = resolve_endpoint_config(
+            &RuntimeOverrides::default(),
+            &with_max(bad.clone()),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("providerOptions.maxTokens must be a positive integer"),
+            "bad maxTokens {bad} -> {error}"
+        );
+    }
+
+    // Models: anthropic/* accepted in parse_models_value, defaults, and sessions.
+    let parsed = rworker_core::parse_models_value(&json!([
+        "anthropic/claude-sonnet-4",
+        { "id": "anthropic/claude-opus-4", "label": "Claude Opus" },
+        "byr/deepseek-v4.1-flash-coder"
+    ]))
+    .expect("anthropic models must be accepted");
+    let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "anthropic/claude-sonnet-4",
+            "anthropic/claude-opus-4",
+            "byr/deepseek-v4.1-flash-coder"
+        ]
+    );
+
+    let extras = rworker_core::extract_default_extra_models(Some(&json!({
+        "models": ["anthropic/claude-sonnet-4"]
+    })));
+    assert!(extras.iter().any(|m| m.id == "anthropic/claude-sonnet-4"));
+
+    let cwd = std::path::Path::new("/tmp/rworker-anthropic");
+    let mut cfg = base_config(cwd);
+    cfg.model = Some("anthropic/claude-sonnet-4".to_string());
+    cfg.provider_options = BTreeMap::from([
+        ("apiProtocol".to_string(), json!("anthropic-messages")),
+        ("maxTokens".to_string(), json!(4_096)),
+        (
+            "models".to_string(),
+            json!([{ "id": "anthropic/claude-opus-4", "label": "Claude Opus" }]),
+        ),
+    ]);
+    cfg.env = BTreeMap::from([
+        (
+            "ANTHROPIC_BASE_URL".to_string(),
+            "https://api.anthropic.com".to_string(),
+        ),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "anthropic-session-key".to_string(),
+        ),
+    ]);
+    let mut settings = rworker_core::SessionSettings::from_ipc(
+        &cfg,
+        &RuntimeOverrides::default(),
+        &[],
+    )
+    .expect("session open must accept anthropic model and options");
+    assert_eq!(settings.model, "anthropic/claude-sonnet-4");
+    assert!(settings
+        .models
+        .iter()
+        .any(|m| m.id == "anthropic/claude-opus-4"));
+    assert_eq!(settings.endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+    assert_eq!(
+        settings.endpoint.upstream_base_url,
+        "https://api.anthropic.com"
+    );
+    assert_eq!(
+        settings.endpoint.api_key.as_deref(),
+        Some("anthropic-session-key")
+    );
+    assert_eq!(settings.endpoint.max_tokens, Some(4_096));
+
+    settings
+        .apply_changes(
+            &rworker_wire::IpcConfigChanges {
+                model: rworker_wire::NullablePatch::Set(
+                    "anthropic/claude-opus-4".to_string(),
+                ),
+                provider_options: Some(BTreeMap::from([(
+                    "maxTokens".to_string(),
+                    json!(8_192),
+                )])),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("configure must accept anthropic model");
+    assert_eq!(settings.model, "anthropic/claude-opus-4");
+    assert_eq!(settings.endpoint.max_tokens, Some(8_192));
+
+    let error = settings
+        .apply_changes(
+            &rworker_wire::IpcConfigChanges {
+                provider_options: Some(BTreeMap::from([(
+                    "maxTokens".to_string(),
+                    json!(0),
+                )])),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("providerOptions.maxTokens must be a positive integer"));
+    // Failed configure leaves existing settings sealed atomically.
+    assert_eq!(settings.endpoint.max_tokens, Some(8_192));
+    assert_eq!(settings.model, "anthropic/claude-opus-4");
+
+    // Default catalog without config file has no default Anthropic models.
+    let catalog = rworker_core::build_catalog(&RuntimeOverrides::default(), &[]).unwrap();
+    assert!(catalog
+        .models
+        .iter()
+        .all(|m| !m.id.to_ascii_lowercase().contains("anthropic")));
+}
+
+#[test]
+fn per_model_protocol_precedence_and_model_config_validation() {
+    let env = BTreeMap::from([
+        (
+            "ANTHROPIC_BASE_URL".to_string(),
+            "https://anthropic.example".to_string(),
+        ),
+        (
+            "OPENAI_BASE_URL".to_string(),
+            "https://openai.example/v1".to_string(),
+        ),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "anthropic-key".to_string(),
+        ),
+        ("OPENAI_API_KEY".to_string(), "openai-key".to_string()),
+    ]);
+    let provider_opts = BTreeMap::from([
+        ("apiProtocol".to_string(), json!("responses")),
+        (
+            "models".to_string(),
+            json!([
+                {
+                    "id": "anthropic/claude-sonnet-4.5",
+                    "label": "Sonnet",
+                    "apiProtocol": "anthropic-messages",
+                    "thinkingOptions": [
+                        {"id": "none", "label": "Off", "effort": "none"},
+                        {"id": "medium", "label": "Medium", "effort": " MEDIUM "},
+                        {"id": "budget-8k", "label": "8K Budget", "budgetTokens": 8192}
+                    ],
+                    "defaultThinkingOptionId": "medium"
+                },
+                {
+                    "id": "byr/custom-chat",
+                    "label": "Custom Chat",
+                    "apiProtocol": "chat_completions",
+                    "thinkingOptions": [
+                        {"id": "off", "label": "Off"},
+                        {"id": "high", "label": "High", "isDefault": true}
+                    ]
+                }
+            ]),
+        ),
+    ]);
+
+    let parsed = extract_provider_models_overlay(&provider_opts)
+        .expect("models overlay parse")
+        .expect("models present");
+    assert_eq!(parsed.len(), 2);
+    let anthropic = &parsed[0];
+    assert_eq!(anthropic.api_protocol, Some(ApiProtocol::AnthropicMessages));
+    let options = anthropic.thinking_options.as_ref().expect("thinking options");
+    assert_eq!(options[0].effort.as_deref(), Some("none"));
+    assert_eq!(options[1].effort.as_deref(), Some("medium"));
+    assert_eq!(options[2].budget_tokens, Some(8_192));
+    assert_eq!(options[2].effort, None);
+    assert_eq!(anthropic.default_thinking_option_id.as_deref(), Some("medium"));
+    let chat = &parsed[1];
+    assert_eq!(chat.api_protocol, Some(ApiProtocol::ChatCompletions));
+    let chat_options = chat.thinking_options.as_ref().expect("chat options");
+    assert_eq!(chat_options[0].effort.as_deref(), Some("none"));
+    assert_eq!(chat.default_thinking_option_id.as_deref(), Some("high"));
+    assert_eq!(chat_options.iter().filter(|option| option.is_default == Some(true)).count(), 1);
+
+    // Per-model protocol overrides providerOptions.apiProtocol and selects its env tier.
+    let endpoint = resolve_endpoint_config_with_model(
+        &RuntimeOverrides::default(),
+        &provider_opts,
+        &env,
+        Some(ApiProtocol::AnthropicMessages),
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+    assert_eq!(endpoint.upstream_base_url, "https://anthropic.example");
+    assert_eq!(endpoint.api_key.as_deref(), Some("anthropic-key"));
+
+    // CLI --api-protocol still wins over the selected model's protocol.
+    let endpoint = resolve_endpoint_config_with_model(
+        &RuntimeOverrides {
+            api_protocol: Some(ApiProtocol::ChatCompletions),
+            ..Default::default()
+        },
+        &provider_opts,
+        &env,
+        Some(ApiProtocol::AnthropicMessages),
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
+    assert_eq!(endpoint.upstream_base_url, "https://openai.example/v1");
+    assert_eq!(endpoint.api_key.as_deref(), Some("openai-key"));
+
+    // Without a model protocol providerOptions.apiProtocol still controls.
+    let chat_provider = BTreeMap::from([(
+        "apiProtocol".to_string(),
+        json!("chat-completions"),
+    )]);
+    let endpoint = resolve_endpoint_config_with_model(
+        &RuntimeOverrides::default(),
+        &chat_provider,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
+
+    // A model protocol also outranks an invalid lower-priority provider value.
+    let invalid_lower = BTreeMap::from([("apiProtocol".to_string(), json!("bogus"))]);
+    let endpoint = resolve_endpoint_config_with_model(
+        &RuntimeOverrides::default(),
+        &invalid_lower,
+        &BTreeMap::new(),
+        Some(ApiProtocol::Responses),
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::Responses);
+    assert!(resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &invalid_lower,
+        &BTreeMap::new()
+    )
+    .is_err());
+
+    // Legacy string/object models inherit the default effort options.
+    let parsed = parse_models_value(&json!([
+        "byr/legacy",
+        {"id": "byr/object", "label": "Object"}
+    ]))
+    .expect("legacy models parse");
+    for model in &parsed {
+        assert_eq!(model.api_protocol, None);
+        let options = model.thinking_options.as_ref().expect("default options");
+        assert_eq!(options.len(), 5);
+        assert_eq!(options[0].effort.as_deref(), Some("none"));
+        assert_eq!(model.default_thinking_option_id.as_deref(), Some("medium"));
+    }
+
+    for (entry, needle) in [
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [
+                    {"id": "both", "label": "Both", "effort": "high", "budgetTokens": 2048}
+                ]
+            }),
+            "must set either effort or budgetTokens, not both",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [{"id": "tiny", "label": "Tiny", "budgetTokens": 512}]
+            }),
+            "budgetTokens must be at least 1024",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [{"id": "weird", "label": "Weird", "effort": "turbo"}]
+            }),
+            "invalid effort 'turbo'",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [
+                    {"id": "high", "label": "High"},
+                    {"id": "high", "label": "High again"}
+                ]
+            }),
+            "duplicate thinking option id 'high'",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [],
+                "defaultThinkingOptionId": "none"
+            }),
+            "thinkingOptions must not be empty",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [{"id": "low", "label": "Low"}],
+                "defaultThinkingOptionId": "missing"
+            }),
+            "defaultThinkingOptionId 'missing' is not one of its thinkingOptions",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M",
+                "thinkingOptions": [{"id": "", "label": "Empty"}]
+            }),
+            "thinking option with empty id",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M", "apiProtocol": "responses",
+                "thinkingOptions": [
+                    {"id": "budget-8k", "label": "8K Budget", "budgetTokens": 8192}
+                ]
+            }),
+            "uses budgetTokens, which requires apiProtocol 'anthropic-messages'",
+        ),
+        (
+            json!({
+                "id": "m", "label": "M", "apiProtocol": "anthropic-messages",
+                "thinkingOptions": [{"id": "min", "label": "Min", "effort": "minimal"}]
+            }),
+            "effort 'minimal' is not supported by apiProtocol 'anthropic-messages'",
+        ),
+        (
+            json!({"id": "m", "label": "M", "apiProtocol": "bogus"}),
+            "unsupported API protocol 'bogus'",
+        ),
+    ] {
+        let error = parse_models_value(&json!([entry])).unwrap_err().to_string();
+        assert!(
+            error.contains(needle),
+            "expected {needle:?} in model validation error, got {error}"
+        );
+    }
+}
+
+#[test]
+fn per_model_thinking_options_session_configure_and_default_effort() {
+    let cwd = std::path::Path::new("/tmp/rworker-per-model");
+    let models = json!([
+        {
+            "id": "byr/limited",
+            "label": "Limited",
+            "thinkingOptions": [
+                {"id": "off", "label": "Off"},
+                {"id": "low", "label": "Low"},
+                {"id": "high", "label": "High", "isDefault": true}
+            ],
+            "defaultThinkingOptionId": "high"
+        },
+        {
+            "id": "byr/chat-only",
+            "label": "Chat Only",
+            "apiProtocol": "chat-completions"
+        },
+        {
+            "id": "anthropic/claude-sonnet-4",
+            "label": "Sonnet",
+            "apiProtocol": "anthropic-messages",
+            "thinkingOptions": [
+                {"id": "none", "label": "Off", "effort": "none"},
+                {"id": "medium", "label": "Medium", "effort": "medium", "isDefault": true},
+                {"id": "budget-8k", "label": "8K Budget", "budgetTokens": 8192}
+            ],
+            "defaultThinkingOptionId": "medium"
+        },
+        {
+            "id": "byr/untyped-budget",
+            "label": "Untyped Budget",
+            "thinkingOptions": [
+                {"id": "budget-8k", "label": "8K Budget", "budgetTokens": 8192}
+            ],
+            "defaultThinkingOptionId": "budget-8k"
+        }
+    ]);
+    let provider_opts = BTreeMap::from([
+        ("apiProtocol".to_string(), json!("responses")),
+        ("models".to_string(), models),
+    ]);
+
+    let mut limited_cfg = base_config(cwd);
+    limited_cfg.model = Some("byr/limited".to_string());
+    limited_cfg.provider_options = provider_opts.clone();
+    let settings =
+        SessionSettings::from_ipc(&limited_cfg, &RuntimeOverrides::default(), &[]).unwrap();
+    assert_eq!(settings.model, "byr/limited");
+    assert_eq!(settings.thinking_option, "high");
+    let option_ids: Vec<&str> = settings
+        .thinking_options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(option_ids, vec!["off", "low", "high"]);
+    assert_eq!(settings.endpoint.api_protocol, ApiProtocol::Responses);
+    assert_eq!(settings.effective_reasoning_effort().as_deref(), Some("high"));
+    assert_eq!(settings.effective_thinking_budget(), None);
+    assert_eq!(
+        settings
+            .to_ipc_state()
+            .thinking_options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["off", "low", "high"]
+    );
+
+    // Explicitly requesting an option unavailable for the selected model fails.
+    let mut invalid_limited_cfg = limited_cfg.clone();
+    invalid_limited_cfg.thinking_option = Some("medium".to_string());
+    let error =
+        SessionSettings::from_ipc(&invalid_limited_cfg, &RuntimeOverrides::default(), &[])
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("unknown thinkingOption 'medium' for model 'byr/limited'"),
+        "{error}"
+    );
+
+    // Anthropic model protocol wins over global responses; default medium is sent as effort.
+    let mut anthropic_cfg = base_config(cwd);
+    anthropic_cfg.model = Some("anthropic/claude-sonnet-4".to_string());
+    anthropic_cfg.provider_options = provider_opts.clone();
+    let mut settings =
+        SessionSettings::from_ipc(&anthropic_cfg, &RuntimeOverrides::default(), &[]).unwrap();
+    assert_eq!(settings.endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+    assert_eq!(settings.thinking_option, "medium");
+    assert_eq!(settings.effective_reasoning_effort().as_deref(), Some("medium"));
+    assert_eq!(settings.effective_thinking_budget(), None);
+
+    settings
+        .apply_changes(
+            &IpcConfigChanges {
+                thinking_option: NullablePatch::Set("budget-8k".to_string()),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("select explicit budget option");
+    assert_eq!(settings.thinking_option, "budget-8k");
+    assert_eq!(settings.effective_reasoning_effort(), None);
+    assert_eq!(settings.effective_thinking_budget(), Some(8_192));
+
+    let error = settings
+        .apply_changes(
+            &IpcConfigChanges {
+                thinking_option: NullablePatch::Set("max".to_string()),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unknown thinkingOption 'max' for model 'anthropic/claude-sonnet-4'"),
+        "{error}"
+    );
+    assert_eq!(settings.thinking_option, "budget-8k");
+    assert_eq!(settings.effective_thinking_budget(), Some(8_192));
+
+    // Switching to a model without that option falls back to that model's default.
+    settings
+        .apply_changes(
+            &IpcConfigChanges {
+                model: NullablePatch::Set("byr/limited".to_string()),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("switch model");
+    assert_eq!(settings.model, "byr/limited");
+    assert_eq!(settings.thinking_option, "high");
+    assert_eq!(settings.endpoint.api_protocol, ApiProtocol::Responses);
+    assert_eq!(settings.effective_reasoning_effort().as_deref(), Some("high"));
+    assert_eq!(
+        settings
+            .thinking_options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["off", "low", "high"]
+    );
+
+    // Model without thinkingOptions inherits defaults; protocol comes from the model.
+    settings
+        .apply_changes(
+            &IpcConfigChanges {
+                model: NullablePatch::Set("byr/chat-only".to_string()),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("switch chat model");
+    assert_eq!(settings.endpoint.api_protocol, ApiProtocol::ChatCompletions);
+    assert_eq!(settings.thinking_option, "high");
+    assert_eq!(
+        settings
+            .thinking_options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["none", "low", "medium", "high", "xhigh"]
+    );
+
+    settings
+        .apply_changes(
+            &IpcConfigChanges {
+                thinking_option: NullablePatch::Reset,
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("reset thinking option");
+    assert_eq!(settings.thinking_option, "medium");
+
+    // Reset also uses the newly selected model's default.
+    settings
+        .apply_changes(
+            &IpcConfigChanges {
+                model: NullablePatch::Set("anthropic/claude-sonnet-4".to_string()),
+                thinking_option: NullablePatch::Set("budget-8k".to_string()),
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("switch to anthropic with budget");
+    assert_eq!(settings.endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+    settings
+        .apply_changes(
+            &IpcConfigChanges {
+                thinking_option: NullablePatch::Reset,
+                ..Default::default()
+            },
+            &RuntimeOverrides::default(),
+            &[],
+        )
+        .expect("reset anthropic thinking");
+    assert_eq!(settings.thinking_option, "medium");
+    assert_eq!(settings.effective_reasoning_effort().as_deref(), Some("medium"));
+    assert_eq!(settings.effective_thinking_budget(), None);
+
+    // Budget options require a resolved Anthropic protocol.
+    let mut untyped_cfg = base_config(cwd);
+    untyped_cfg.model = Some("byr/untyped-budget".to_string());
+    untyped_cfg.provider_options = provider_opts.clone();
+    let error = SessionSettings::from_ipc(&untyped_cfg, &RuntimeOverrides::default(), &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("uses budgetTokens, which requires apiProtocol 'anthropic-messages'"),
+        "{error}"
+    );
+    let mut anthropic_provider = provider_opts.clone();
+    anthropic_provider.insert("apiProtocol".to_string(), json!("anthropic-messages"));
+    untyped_cfg.provider_options = anthropic_provider;
+    let untyped =
+        SessionSettings::from_ipc(&untyped_cfg, &RuntimeOverrides::default(), &[]).unwrap();
+    assert_eq!(untyped.endpoint.api_protocol, ApiProtocol::AnthropicMessages);
+    assert_eq!(untyped.effective_reasoning_effort(), None);
+    assert_eq!(untyped.effective_thinking_budget(), Some(8_192));
 }
 
 // ---------------------------------------------------------------------------

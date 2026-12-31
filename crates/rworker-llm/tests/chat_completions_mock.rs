@@ -331,6 +331,7 @@ fn request(history: Vec<TurnEntry>) -> LlmRequest {
         history,
         tools_raw: tools_raw(),
         reasoning_effort: Some("high".to_string()),
+        thinking_budget: None,
     }
 }
 

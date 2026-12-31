@@ -30,8 +30,13 @@ use serde_json::value::RawValue;
 use serde_json::{Error as JsonError, Value};
 use tokio_util::sync::CancellationToken;
 
+mod anthropic_messages;
 mod chat_completions;
 
+pub use anthropic_messages::{
+    AnthropicMessagesClientConfig, AnthropicMessagesDriver, ANTHROPIC_API_VERSION,
+    DEFAULT_ANTHROPIC_MAX_TOKENS,
+};
 pub use chat_completions::{ChatCompletionsClientConfig, ChatCompletionsDriver};
 
 const SSE_INCLUDE: &str = "reasoning.encrypted_content";
@@ -73,6 +78,8 @@ pub struct LlmRequest {
     pub history: Vec<TurnEntry>,
     pub tools_raw: Box<RawValue>,
     pub reasoning_effort: Option<String>,
+    /// Explicit Anthropic thinking budget (used only by the Messages driver).
+    pub thinking_budget: Option<u32>,
 }
 
 /// Incremental events emitted while consuming a Responses SSE stream.
@@ -1468,6 +1475,7 @@ mod tests {
             )
             .unwrap(),
             reasoning_effort: effort.map(str::to_string),
+            thinking_budget: None,
         }
     }
 

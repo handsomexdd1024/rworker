@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
   PROVIDER_PROTOCOL_VERSION,
@@ -193,6 +196,13 @@ export class RworkerConnection implements ProviderConnection {
     }
     switch (input.type) {
       case "catalog": {
+        if (
+          this.activeSessions.size === 0 &&
+          this.pending.size === 0 &&
+          (await this.bridge.hasBinaryChanged())
+        ) {
+          await this.bridge.restart();
+        }
         const frame: IpcFrame = {
           type: "catalog",
           requestId: input.requestId,
@@ -677,8 +687,71 @@ export interface RworkerProviderOptions extends RworkerProviderDependencies {
   onConnection?: (connection: ProviderConnection) => void;
 }
 
-function defaultCatalogArgv(): string[] {
-  return ["catalog"];
+function extractConfigArg(args: readonly string[]): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--config" && i + 1 < args.length) {
+      const next = args[i + 1].trim();
+      if (next.length > 0) {
+        found = next;
+      }
+      i += 1;
+    } else if (arg.startsWith("--config=")) {
+      const value = arg.slice("--config=".length).trim();
+      if (value.length > 0) {
+        found = value;
+      }
+    }
+  }
+  return found;
+}
+
+function resolveRworkerConfigPath(
+  args: readonly string[],
+  env: Readonly<Record<string, string>>,
+): string {
+  const fromArgs = extractConfigArg(args);
+  if (fromArgs !== undefined) {
+    return fromArgs;
+  }
+  const fromEnv = env.RWORKER_CONFIG?.trim();
+  if (fromEnv && fromEnv.length > 0) {
+    return fromEnv;
+  }
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg && xdg.length > 0) {
+    return path.join(xdg, "rworker", "config.json");
+  }
+  const home = env.HOME?.trim() || os.homedir();
+  return path.join(home, ".config", "rworker", "config.json");
+}
+
+type ConfigFileFingerprint =
+  | { path: string; state: "present"; digest: string }
+  | { path: string; state: "missing" }
+  | { path: string; state: "error"; code: string };
+
+async function fingerprintConfigFile(configPath: string): Promise<ConfigFileFingerprint> {
+  try {
+    const content = await fs.readFile(configPath);
+    const digest = createHash("sha256").update(content).digest("hex");
+    return { path: configPath, state: "present", digest };
+  } catch (cause) {
+    const code =
+      typeof cause === "object" && cause !== null && "code" in cause
+        ? String((cause as { code?: unknown }).code ?? "unknown")
+        : "unknown";
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { path: configPath, state: "missing" };
+    }
+    return { path: configPath, state: "error", code };
+  }
+}
+
+function defaultCatalogArgv(launchArgs: readonly string[]): string[] {
+  const configArg = extractConfigArg(launchArgs);
+  return configArg !== undefined ? ["catalog", "--config", configArg] : ["catalog"];
 }
 
 function sanitizeDiagnostic(
@@ -703,6 +776,7 @@ function catalogCacheKey(
   effectiveCommand: string,
   effectiveArgs: readonly string[],
   effectiveEnv: Record<string, string>,
+  configFingerprint: ConfigFileFingerprint,
 ): string {
   const envEntries = Object.entries(effectiveEnv)
     .filter((entry): entry is [string, string] => typeof entry[1] === "string")
@@ -714,6 +788,7 @@ function catalogCacheKey(
     command: effectiveCommand,
     args: effectiveArgs,
     env: envEntries,
+    config: configFingerprint,
   });
   const digest = createHash("sha256").update(payload).digest("hex").slice(0, 32);
   return `rworker-direct:v1:${digest}`;
@@ -725,22 +800,25 @@ export function createRworkerProvider(options: RworkerProviderOptions = {}): Pro
     id: "rworker",
     label: "rworker",
     description:
-      "Native rworker --stdio provider for Paseo (OpenAI Responses and Chat Completions, single multiplexed child process).",
+      "Native rworker --stdio provider for Paseo (OpenAI Responses, Chat Completions, and Anthropic Messages, single multiplexed child process).",
     catalogRefresh: "on_demand",
     command: RWROKER_COMMAND,
     async getCatalogCacheKey(catalogOptions: ProviderCatalogOptions): Promise<string | undefined> {
       const launch = resolveLaunch(catalogOptions.launch);
+      const configPath = resolveRworkerConfigPath(launch.args, launch.env);
+      const configFingerprint = await fingerprintConfigFile(configPath);
       return catalogCacheKey(
         catalogOptions,
         launch.command,
         launch.args,
         launch.env,
+        configFingerprint,
       );
     },
     async status(request: ProviderStatusRequest): Promise<ProviderStatus> {
       const launch = resolveLaunch(request.launch);
       try {
-        const result = await run(launch.command, defaultCatalogArgv(), {
+        const result = await run(launch.command, defaultCatalogArgv(launch.args), {
           env: launch.env,
           timeout: 15_000,
           maxBuffer: 1024 * 1024,

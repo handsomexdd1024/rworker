@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    sse_chat_message, sse_function_call, sse_message, MockResponse, MockResponsesServer,
+    sse_anthropic_message, sse_anthropic_tool_use, sse_chat_message, sse_function_call,
+    sse_message, MockResponse, MockResponsesServer,
 };
 use rworker_wire::{IpcOutbound, IpcPromptResult, IpcTimelineItem, SessionEventPayload};
 use serde_json::{json, Value};
@@ -871,19 +872,157 @@ async fn exec_json_mode_and_error_exit_code() {
 
 #[tokio::test]
 async fn catalog_outputs_valid_json_without_anthropic() {
-    let out = Command::new(BIN)
-        .args(["catalog"])
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_cfg = dir.path().join("missing-config.json");
+    let empty_out = Command::new(BIN)
+        .args(["catalog", "--config"])
+        .arg(&missing_cfg)
         .output()
         .await
-        .expect("run rworker catalog");
+        .expect("run rworker catalog without config");
+    assert!(empty_out.status.success());
+    let empty_val: Value =
+        serde_json::from_slice(&empty_out.stdout).expect("catalog must be valid JSON");
+    assert_eq!(
+        empty_val["models"].as_array().expect("models array").len(),
+        0
+    );
+
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec_pretty(&json!({
+            "shownModels": ["model-b", "model-a"],
+            "options": {
+                "models": [
+                    { "id": "model-a", "label": "Model A" },
+                    { "id": "model-b", "label": "Model B", "isDefault": true },
+                    { "id": "model-hidden", "label": "Hidden" }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(BIN)
+        .args(["catalog", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .await
+        .expect("run rworker catalog with config");
     assert!(out.status.success());
     let val: Value = serde_json::from_slice(&out.stdout).expect("catalog must be valid JSON");
     let models = val["models"].as_array().expect("catalog.models must be an array");
-    assert!(!models.is_empty());
-    assert!(models.iter().all(|m| {
-        let id = m["id"].as_str().unwrap_or("");
-        !id.starts_with("anthropic/")
-    }));
+    let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(ids, vec!["model-b", "model-a"]);
+    assert_eq!(val["defaultModel"], "model-b");
+}
+
+#[tokio::test]
+async fn serve_stdio_catalog_reloads_config_file_dynamically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec_pretty(&json!({
+            "options": {
+                "models": [
+                    { "id": "model-v1", "label": "Model V1", "isDefault": true }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(BIN)
+        .args(["serve", "--stdio", "--config"])
+        .arg(&cfg_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rworker serve --stdio");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    async fn write_json(stdin: &mut ChildStdin, val: &Value) {
+        let mut s = serde_json::to_string(val).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+    async fn read_json(lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("stdout timeout")
+            .expect("stdout io")
+            .expect("stdout eof");
+        serde_json::from_str(&line).expect("valid json frame")
+    }
+
+    write_json(
+        &mut stdin,
+        &json!({
+            "type": "initialize",
+            "requestId": "init-1",
+            "protocolVersion": 1,
+            "capabilities": []
+        }),
+    )
+    .await;
+    let init_resp = read_json(&mut lines).await;
+    assert_eq!(init_resp["type"], "initialized");
+
+    write_json(
+        &mut stdin,
+        &json!({ "type": "catalog", "requestId": "cat-1" }),
+    )
+    .await;
+    let cat1 = read_json(&mut lines).await;
+    assert_eq!(cat1["type"], "catalog");
+    assert_eq!(cat1["catalog"]["models"][0]["id"], "model-v1");
+
+    // Edit config.json on disk while serve --stdio is still running.
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec_pretty(&json!({
+            "options": {
+                "models": [
+                    { "id": "model-v2", "label": "Model V2", "isDefault": true },
+                    { "id": "model-v3", "label": "Model V3" }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    write_json(
+        &mut stdin,
+        &json!({ "type": "catalog", "requestId": "cat-2" }),
+    )
+    .await;
+    let cat2 = read_json(&mut lines).await;
+    assert_eq!(cat2["type"], "catalog");
+    let ids: Vec<&str> = cat2["catalog"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["model-v2", "model-v3"]);
+
+    write_json(&mut stdin, &json!({ "type": "shutdown" })).await;
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("shutdown wait")
+        .expect("wait");
+    assert!(status.success());
 }
 
 #[tokio::test]
@@ -960,7 +1099,10 @@ async fn doctor_health_redaction_bili_off_and_transcripts_env() {
         "doctor 200 failed: stdout={text_out}\nstderr={text_err}"
     );
     assert!(text_out.contains("http_200"), "missing http_200: {text_out}");
-    assert!(text_out.contains("[SET]"), "missing redacted [SET]: {text_out}");
+    assert!(
+        text_out.contains("[REDACTED]"),
+        "missing redacted [REDACTED]: {text_out}"
+    );
     assert!(
         text_out.contains(&custom_dir_str),
         "doctor should honor RWORKER_TRANSCRIPTS_DIR: {text_out}"
@@ -993,8 +1135,8 @@ async fn doctor_health_redaction_bili_off_and_transcripts_env() {
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["biliStats"]["status"], "http_200");
     assert_eq!(parsed["transcriptsDir"], custom_dir_str);
-    assert_eq!(parsed["env"]["RWORKER_API_KEY"], "[SET]");
-    assert_eq!(parsed["env"]["OPENAI_API_KEY"], "[SET]");
+    assert_eq!(parsed["env"]["RWORKER_API_KEY"], "[REDACTED]");
+    assert_eq!(parsed["env"]["OPENAI_API_KEY"], "[REDACTED]");
     assert!(!json_out.contains(secret_rw) && !json_err.contains(secret_rw));
     assert!(!json_out.contains(secret_oai) && !json_err.contains(secret_oai));
 
@@ -1088,6 +1230,280 @@ async fn doctor_chat_completions_cli_and_env_endpoint() {
         parsed["resolvedEndpoint"],
         "https://api.openai.com/v1/chat/completions"
     );
+}
+
+#[tokio::test]
+async fn exec_anthropic_messages_end_to_end_tool_call() {
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_h = Arc::clone(&step);
+
+    let server = MockResponsesServer::start(Arc::new(move |req, _| {
+        let n = step_h.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(req.path, "/v1/messages");
+        assert_eq!(req.header("x-api-key"), Some("test-anthropic-key"));
+        assert_eq!(req.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(req.header("accept"), Some("text/event-stream"));
+        assert!(
+            req.header("authorization").is_none(),
+            "Anthropic must not send Authorization Bearer"
+        );
+        let body = req.body_json();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["max_tokens"], 16_384);
+        assert_eq!(body["model"], "anthropic/claude-sonnet-4");
+        assert_eq!(body["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(body["output_config"], json!({ "effort": "medium" }));
+        let messages = body["messages"]
+            .as_array()
+            .expect("messages must be an array");
+        let tools = body["tools"].as_array().expect("tools must be an array");
+        assert!(
+            tools.iter().any(|t| t["name"] == "bash"),
+            "expected bash tool in Anthropic request: {tools:?}"
+        );
+        assert_eq!(
+            tools.last().unwrap().get("cache_control"),
+            Some(&json!({ "type": "ephemeral" }))
+        );
+        if n == 0 {
+            assert_eq!(messages[0]["role"], "user");
+            MockResponse::Sse(sse_anthropic_tool_use(
+                "msg_anthropic_tool_1",
+                "toolu_anthropic_e2e_1",
+                "bash",
+                &json!({ "command": "echo ANTHROPIC_TOOL_OK" }),
+                1_000,
+                800,
+                20,
+            ))
+        } else {
+            let assistant = messages
+                .iter()
+                .find(|m| m["role"] == "assistant")
+                .expect("assistant replay message");
+            let content = assistant["content"]
+                .as_array()
+                .expect("assistant content blocks");
+            let tool_use = content
+                .iter()
+                .find(|b| b["type"] == "tool_use")
+                .expect("replayed tool_use block");
+            assert_eq!(tool_use["id"], "toolu_anthropic_e2e_1");
+            assert_eq!(tool_use["name"], "bash");
+            assert_eq!(tool_use["input"]["command"], "echo ANTHROPIC_TOOL_OK");
+
+            let user = messages
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .expect("user tool_result message");
+            let user_content = user["content"].as_array().expect("user content blocks");
+            let tool_result = user_content
+                .iter()
+                .find(|b| b["type"] == "tool_result")
+                .expect("tool_result block");
+            assert_eq!(tool_result["tool_use_id"], "toolu_anthropic_e2e_1");
+            let result_str = serde_json::to_string(&tool_result["content"]).unwrap();
+            assert!(
+                result_str.contains("ANTHROPIC_TOOL_OK"),
+                "tool_result must contain bash output: {result_str}"
+            );
+            MockResponse::Sse(sse_anthropic_message(
+                "msg_anthropic_answer_2",
+                "Final anthropic answer",
+                1_000,
+                800,
+                50,
+            ))
+        }
+    }))
+    .await;
+
+    let cwd_str = cwd.path().display().to_string();
+    let output = Command::new(BIN)
+        .args([
+            "exec",
+            "--cwd",
+            &cwd_str,
+            "--model",
+            "anthropic/claude-sonnet-4",
+            "--api-protocol",
+            "anthropic-messages",
+            "--bili",
+            "off",
+            "--mode",
+            "auto",
+            "Run anthropic tool",
+        ])
+        .env_remove("RWORKER_UPSTREAM_URL")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("RWORKER_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("RWORKER_API_PROTOCOL")
+        .env("ANTHROPIC_BASE_URL", server.url())
+        .env("ANTHROPIC_API_KEY", "test-anthropic-key")
+        .output()
+        .await
+        .expect("run rworker exec using Anthropic Messages");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Anthropic exec failed: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Final anthropic answer"),
+        "missing final text in stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains("[tool:completed]"),
+        "missing tool activity in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Cache: 80.0%"),
+        "missing cache hit metric in stderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("test-anthropic-key") && !stderr.contains("test-anthropic-key"),
+        "Anthropic API key must not leak"
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn doctor_anthropic_aliases_env_fallback_and_redaction() {
+    let secret = "sk-anthropic-secret-MUST-NOT-LEAK-333";
+
+    let cli = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://api.anthropic.com",
+            "--api-protocol",
+            "anthropic-messages",
+            "--bili",
+            "off",
+            "--json",
+        ])
+        .env_remove("RWORKER_UPSTREAM_URL")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("RWORKER_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("ANTHROPIC_BASE_URL", "https://anthropic-env.example")
+        .env("ANTHROPIC_API_KEY", secret)
+        .output()
+        .await
+        .expect("run Anthropic doctor CLI");
+    assert!(
+        cli.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_out = String::from_utf8_lossy(&cli.stdout);
+    let cli_err = String::from_utf8_lossy(&cli.stderr);
+    let parsed: Value = serde_json::from_slice(&cli.stdout).expect("Anthropic doctor JSON");
+    assert_eq!(parsed["apiProtocol"], "anthropic-messages");
+    assert_eq!(
+        parsed["resolvedEndpoint"],
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert!(parsed["resolvedResponsesEndpoint"].is_null());
+    assert_eq!(parsed["apiKeyConfigured"], true);
+    assert_eq!(
+        parsed["env"]["ANTHROPIC_BASE_URL"],
+        "https://anthropic-env.example"
+    );
+    assert_eq!(parsed["env"]["ANTHROPIC_API_KEY"], "[REDACTED]");
+    assert!(!cli_out.contains(secret) && !cli_err.contains(secret));
+
+    // Alias `anthropic` with process env ANTHROPIC_BASE_URL fallback (text mode).
+    let env_run = Command::new(BIN)
+        .args(["doctor", "--api-protocol", "anthropic", "--bili", "off"])
+        .env_remove("RWORKER_UPSTREAM_URL")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("RWORKER_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("RWORKER_API_PROTOCOL")
+        .env("ANTHROPIC_BASE_URL", "https://anthropic-env.example")
+        .env("ANTHROPIC_API_KEY", secret)
+        .output()
+        .await
+        .expect("run Anthropic doctor via env");
+    let text_out = String::from_utf8_lossy(&env_run.stdout);
+    let text_err = String::from_utf8_lossy(&env_run.stderr);
+    assert!(
+        env_run.status.success(),
+        "stdout={text_out}\nstderr={text_err}"
+    );
+    assert!(
+        text_out.contains("api_protocol:       anthropic-messages"),
+        "missing protocol line: {text_out}"
+    );
+    assert!(
+        text_out.contains("endpoint:           https://anthropic-env.example/v1/messages"),
+        "missing env fallback endpoint: {text_out}"
+    );
+    assert!(
+        text_out.contains("ANTHROPIC_BASE_URL: https://anthropic-env.example"),
+        "missing ANTHROPIC_BASE_URL report: {text_out}"
+    );
+    assert!(
+        text_out.contains("ANTHROPIC_API_KEY: [REDACTED]"),
+        "missing redacted ANTHROPIC_API_KEY: {text_out}"
+    );
+    assert!(!text_out.contains(secret) && !text_err.contains(secret));
+
+    // Alias `messages` via RWORKER_API_PROTOCOL env.
+    let env_proto = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://api.anthropic.com",
+            "--bili",
+            "off",
+            "--json",
+        ])
+        .env_remove("RWORKER_UPSTREAM_URL")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("RWORKER_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_BASE_URL")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("RWORKER_API_PROTOCOL", "messages")
+        .output()
+        .await
+        .expect("run Anthropic doctor via protocol alias env");
+    assert!(
+        env_proto.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&env_proto.stderr)
+    );
+    let parsed_alias: Value =
+        serde_json::from_slice(&env_proto.stdout).expect("alias doctor JSON");
+    assert_eq!(parsed_alias["apiProtocol"], "anthropic-messages");
+    assert_eq!(
+        parsed_alias["resolvedEndpoint"],
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(parsed_alias["env"]["ANTHROPIC_BASE_URL"], "[UNSET]");
+    assert_eq!(parsed_alias["env"]["ANTHROPIC_API_KEY"], "[UNSET]");
+
+    // CLI help advertises anthropic-messages and its aliases.
+    for sub in ["serve", "exec", "doctor"] {
+        let help = Command::new(BIN)
+            .args([sub, "--help"])
+            .output()
+            .await
+            .expect("run rworker --help");
+        let help_out = String::from_utf8_lossy(&help.stdout);
+        assert!(help.status.success(), "{sub} --help failed");
+        assert!(
+            help_out.contains("anthropic-messages") && help_out.contains("aliases"),
+            "{sub} --help must mention anthropic-messages aliases: {help_out}"
+        );
+    }
 }
 
 #[tokio::test]

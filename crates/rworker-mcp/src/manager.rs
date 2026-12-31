@@ -221,6 +221,8 @@ impl McpManager {
             output,
             is_error,
             detail,
+            truncated: false,
+            spill_path: None,
         })
     }
 

@@ -7,10 +7,11 @@ pub mod transcript;
 pub mod validate;
 
 pub use config::{
-    default_modes, default_responses_models, default_thinking_options, default_transcripts_dir,
-    is_loopback_url, resolve_api_endpoint, resolve_chat_completions_endpoint,
-    resolve_responses_endpoint, ApiProtocol, DEFAULT_BILI_PROXY_URL, DEFAULT_MODE_ID, DEFAULT_MODEL_ID,
-    DEFAULT_THINKING_OPTION_ID, DEFAULT_UPSTREAM_BASE_URL,
+    canonical_reasoning_effort, default_config_dir, default_config_file, default_modes,
+    default_thinking_options, default_transcripts_dir, is_loopback_url,
+    resolve_anthropic_messages_endpoint, resolve_api_endpoint, resolve_chat_completions_endpoint,
+    resolve_responses_endpoint, ApiProtocol, CONFIG_FILE_NAME, DEFAULT_BILI_PROXY_URL,
+    DEFAULT_MODE_ID, DEFAULT_MODEL_ID, DEFAULT_THINKING_OPTION_ID, DEFAULT_UPSTREAM_BASE_URL,
 };
 pub use error::{RworkerError, WireError};
 pub use ipc::*;
@@ -186,22 +187,23 @@ mod tests {
 
     #[test]
     fn catalog_endpoints_and_tool_freeze() {
-        let models = default_responses_models();
-        assert_eq!(models.len(), 7);
-        assert!(models.iter().all(|m| !m.id.starts_with("anthropic/")));
+        let modes = default_modes();
+        assert_eq!(modes.len(), 3);
+        let thinking = default_thinking_options();
         assert_eq!(
-            models
-                .iter()
-                .find(|m| m.is_default == Some(true))
-                .map(|m| m.id.as_str()),
-            Some(DEFAULT_MODEL_ID)
+            thinking.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["none", "low", "medium", "high", "xhigh"]
         );
         assert_eq!(
-            models
+            thinking
                 .iter()
-                .find(|m| m.id == "byr/kimi-k3.1-pro")
-                .and_then(|m| m.context_window_max_tokens),
-            Some(256_000)
+                .find(|t| t.is_default == Some(true))
+                .map(|t| t.id.as_str()),
+            Some(DEFAULT_THINKING_OPTION_ID)
+        );
+        assert_eq!(
+            default_config_file().file_name().and_then(|s| s.to_str()),
+            Some(CONFIG_FILE_NAME)
         );
 
         assert_eq!(

@@ -1447,12 +1447,19 @@ async fn skills_configure_redaction_metrics_and_multiplexing() {
     assert_eq!(cache_metric.value, "10.0%");
     assert_eq!(cache_metric.tone.as_deref(), Some("warning"));
 
-    // session.configure rejects anthropic/* and supports NullablePatch::Reset.
+    // session.configure accepts anthropic/* models and supports NullablePatch::Reset.
     hub.handle_request(IpcRequest::SessionConfigure {
-        request_id: "cfg-bad".to_string(),
+        request_id: "cfg-anthro".to_string(),
         session_id: "sess-a".to_string(),
         changes: IpcConfigChanges {
             model: NullablePatch::Set("anthropic/claude-sonnet-4".to_string()),
+            provider_options: Some(BTreeMap::from([
+                (
+                    "apiProtocol".to_string(),
+                    serde_json::json!("anthropic-messages"),
+                ),
+                ("maxTokens".to_string(), serde_json::json!(20_480)),
+            ])),
             ..Default::default()
         },
     })
@@ -1460,7 +1467,7 @@ async fn skills_configure_redaction_metrics_and_multiplexing() {
     let _ = recv_until(&mut rx, |ev| {
         matches!(
             ev,
-            IpcOutbound::RequestFailed { request_id, .. } if request_id == "cfg-bad"
+            IpcOutbound::RequestCompleted { request_id } if request_id == "cfg-anthro"
         )
     })
     .await;

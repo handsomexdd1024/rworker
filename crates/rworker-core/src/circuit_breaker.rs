@@ -50,11 +50,37 @@ impl CircuitBreaker {
         out
     }
 
+    /// Computes a canonical SHA-256 hash of a parsed JSON value.
+    pub fn canonical_value_hash(val: &Value) -> [u8; 32] {
+        let sorted = sort_json_value(val.clone());
+        let canonical = serde_json::to_string(&sorted).unwrap_or_else(|_| val.to_string());
+        let digest = Sha256::digest(canonical.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
     /// Records the outcome of a tool call. Resets the streak to 0 on success,
     /// increments on failure, and returns `true` when the failure streak reaches
     /// or exceeds [`Self::THRESHOLD`].
     pub fn record(&mut self, tool: &str, raw: &RawValue, is_err: bool) -> bool {
-        let key = (tool.to_string(), Self::canonical_args_hash(raw));
+        self.record_effective(tool, raw, None, is_err)
+    }
+
+    /// Records the outcome of a tool call using `override_input` (e.g., from an
+    /// approval override) when present, falling back to `raw`.
+    pub fn record_effective(
+        &mut self,
+        tool: &str,
+        raw: &RawValue,
+        override_input: Option<&Value>,
+        is_err: bool,
+    ) -> bool {
+        let hash = match override_input {
+            Some(val) => Self::canonical_value_hash(val),
+            None => Self::canonical_args_hash(raw),
+        };
+        let key = (tool.to_string(), hash);
         if !is_err {
             self.streaks.remove(&key);
             return false;

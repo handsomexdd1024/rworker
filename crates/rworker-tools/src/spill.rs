@@ -59,12 +59,22 @@ pub async fn truncate_and_spill(
 
     let head_budget = max_chars / 2;
     let tail_budget = max_chars - head_budget;
-    let head: String = raw.chars().take(head_budget).collect();
-    let tail: String = {
-        let mut chars: Vec<char> = raw.chars().rev().take(tail_budget).collect();
-        chars.reverse();
-        chars.into_iter().collect()
+    let head_end = raw
+        .char_indices()
+        .nth(head_budget)
+        .map(|(idx, _)| idx)
+        .unwrap_or(raw.len());
+    let tail_start = if tail_budget == 0 {
+        raw.len()
+    } else {
+        raw.char_indices()
+            .rev()
+            .nth(tail_budget - 1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
     };
+    let head = &raw[..head_end];
+    let tail = &raw[tail_start..];
 
     let spill_path = cfg
         .spill_root_dir
@@ -73,10 +83,6 @@ pub async fn truncate_and_spill(
 
     let spill_display = spill_path.display().to_string();
     let omitted_chars = total_chars.saturating_sub(head_budget + tail_budget);
-    let marker = format!(
-        "\n... [output truncated: {omitted_chars} chars omitted; full output saved to {spill_display} ({total_lines} lines total)] ...\n"
-    );
-    let content = format!("{head}{marker}{tail}");
 
     let spill_ok = async {
         if let Some(parent) = spill_path.parent() {
@@ -88,16 +94,24 @@ pub async fn truncate_and_spill(
     .await;
 
     match spill_ok {
-        Ok(()) => TruncatedOutput {
-            content,
-            truncated: true,
-            spill_path: Some(spill_path),
-            total_lines,
-        },
+        Ok(()) => {
+            let marker = format!(
+                "\n... [output truncated: {omitted_chars} chars omitted; full output saved to {spill_display} ({total_lines} lines total)] ...\n"
+            );
+            TruncatedOutput {
+                content: format!("{head}{marker}{tail}"),
+                truncated: true,
+                spill_path: Some(spill_path),
+                total_lines,
+            }
+        }
         Err(err) => {
             tracing::warn!(error = %err, path = %spill_path.display(), "failed to spill truncated tool output");
+            let marker = format!(
+                "\n... [output truncated: {omitted_chars} chars omitted; failed to save full output to {spill_display}: {err} ({total_lines} lines total)] ...\n"
+            );
             TruncatedOutput {
-                content,
+                content: format!("{head}{marker}{tail}"),
                 truncated: true,
                 spill_path: None,
                 total_lines,

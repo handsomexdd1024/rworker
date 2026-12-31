@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rworker_wire::{ProgressSink, ToolProgressEvent};
@@ -18,6 +19,8 @@ pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 /// Grace period between SIGTERM and SIGKILL when tearing down a process group.
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
+/// Maximum bytes buffered in memory per stream (stdout/stderr) to prevent OOM.
+pub const MAX_SHELL_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 /// Safety bound when awaiting piped readers after the shell exited.
 const READER_GRACE: Duration = Duration::from_secs(5);
 
@@ -26,6 +29,10 @@ const READER_GRACE: Duration = Duration::from_secs(5);
 pub struct ShellResult {
     pub stdout: String,
     pub stderr: String,
+    /// Chronologically interleaved stdout and stderr output.
+    pub combined: String,
+    /// Bytes dropped beyond [`MAX_SHELL_CAPTURE_BYTES`] across streams.
+    pub truncated_bytes: usize,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub canceled: bool,
@@ -33,7 +40,15 @@ pub struct ShellResult {
 
 #[cfg(unix)]
 fn shell_program() -> &'static str {
-    "/bin/sh"
+    static SHELL: OnceLock<&'static str> = OnceLock::new();
+    *SHELL.get_or_init(|| {
+        for candidate in ["/bin/bash", "/usr/bin/bash"] {
+            if Path::new(candidate).is_file() {
+                return candidate;
+            }
+        }
+        "/bin/sh"
+    })
 }
 
 #[cfg(windows)]
@@ -41,36 +56,186 @@ fn shell_program() -> &'static str {
     "cmd.exe"
 }
 
+/// Incremental UTF-8 decoder that carries incomplete trailing multi-byte
+/// sequences across read chunk boundaries without producing spurious U+FFFD.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let mut combined_buf;
+        let slice: &[u8] = if self.pending.is_empty() {
+            bytes
+        } else {
+            combined_buf = Vec::with_capacity(self.pending.len() + bytes.len());
+            combined_buf.extend_from_slice(&self.pending);
+            combined_buf.extend_from_slice(bytes);
+            self.pending.clear();
+            &combined_buf
+        };
+
+        let mut out = String::with_capacity(slice.len());
+        let mut rest = slice;
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Safety: guaranteed valid UTF-8 by Utf8Error::valid_up_to.
+                        let prefix = std::str::from_utf8(&rest[..valid_up_to]).unwrap();
+                        out.push_str(prefix);
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            rest = &rest[valid_up_to + invalid_len..];
+                        }
+                        None => {
+                            // Incomplete trailing sequence; save for next read.
+                            self.pending.extend_from_slice(&rest[valid_up_to..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            String::new()
+        } else {
+            self.pending.clear();
+            "\u{FFFD}".to_string()
+        }
+    }
+}
+
+#[derive(Default)]
+struct CombinedBuffer {
+    text: String,
+    dropped_bytes: usize,
+    max_bytes: usize,
+}
+
+impl CombinedBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            text: String::new(),
+            dropped_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let remaining = self.max_bytes.saturating_sub(self.text.len());
+        if remaining == 0 {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(chunk.len());
+            return;
+        }
+        if chunk.len() <= remaining {
+            self.text.push_str(chunk);
+        } else {
+            let cut = floor_char_boundary(chunk, remaining);
+            self.text.push_str(&chunk[..cut]);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(chunk.len() - cut);
+        }
+    }
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+struct StreamCapture {
+    text: String,
+    dropped_bytes: usize,
+}
+
 fn spawn_reader<R>(
     mut reader: R,
     call_id: String,
     progress: Option<ProgressSink>,
-) -> tokio::task::JoinHandle<io::Result<Vec<u8>>>
+    combined: Arc<Mutex<CombinedBuffer>>,
+    max_stream_bytes: usize,
+) -> tokio::task::JoinHandle<io::Result<StreamCapture>>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut collected = Vec::new();
+        let mut text = String::new();
+        let mut dropped_bytes = 0usize;
+        let mut decoder = Utf8StreamDecoder::default();
         let mut buf = [0u8; 8192];
+
+        let mut record_chunk = |chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            let remaining = max_stream_bytes.saturating_sub(text.len());
+            if remaining == 0 {
+                dropped_bytes = dropped_bytes.saturating_add(chunk.len());
+            } else if chunk.len() <= remaining {
+                text.push_str(chunk);
+            } else {
+                let cut = floor_char_boundary(chunk, remaining);
+                text.push_str(&chunk[..cut]);
+                dropped_bytes = dropped_bytes.saturating_add(chunk.len() - cut);
+            }
+
+            if let Ok(mut guard) = combined.lock() {
+                guard.push(chunk);
+            }
+
+            if let Some(sink) = &progress {
+                sink(ToolProgressEvent::OutputChunk {
+                    call_id: call_id.clone(),
+                    chunk: chunk.to_string(),
+                });
+            }
+        };
+
         loop {
             let n = reader.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
-            collected.extend_from_slice(&buf[..n]);
-            if let Some(sink) = &progress {
-                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                sink(ToolProgressEvent::OutputChunk {
-                    call_id: call_id.clone(),
-                    chunk,
-                });
-            }
+            let decoded = decoder.push(&buf[..n]);
+            record_chunk(&decoded);
         }
-        Ok(collected)
+        let trailing = decoder.finish();
+        record_chunk(&trailing);
+
+        Ok(StreamCapture {
+            text,
+            dropped_bytes,
+        })
     })
 }
 
-fn flatten_join(res: Result<io::Result<Vec<u8>>, tokio::task::JoinError>) -> io::Result<Vec<u8>> {
+fn flatten_join(
+    res: Result<io::Result<StreamCapture>, tokio::task::JoinError>,
+) -> io::Result<StreamCapture> {
     match res {
         Ok(inner) => inner,
         Err(err) => Err(io::Error::new(io::ErrorKind::Other, err)),
@@ -152,10 +317,6 @@ mod windows_job {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    // The workspace enables Win32_Foundation, Win32_System_JobObjects and
-    // Win32_System_Threading. windows-sys additionally gates CreateJobObjectW
-    // behind Win32_Security because of its SECURITY_ATTRIBUTES pointer, which
-    // is unused here; bind the kernel32 entry point directly and pass NULL.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(
@@ -164,11 +325,7 @@ mod windows_job {
         ) -> HANDLE;
     }
 
-    /// Owns a Windows Job Object configured with KILL_ON_JOB_CLOSE so all
-    /// descendant processes are cleaned up when the job is closed or terminated.
     pub struct Job {
-        // Stored as an integer so the handle owner stays Send + Sync across
-        // await points; converted back to HANDLE for every Win32 call.
         handle: usize,
     }
 
@@ -207,7 +364,6 @@ mod windows_job {
             }
         }
 
-        /// Terminates every process currently in the job.
         pub fn terminate(&self) {
             unsafe {
                 TerminateJobObject(self.handle as HANDLE, 1);
@@ -227,12 +383,10 @@ mod windows_job {
 /// Runs `cmd` with the platform shell in its own process group/job.
 ///
 /// - stdin is explicitly `/dev/null` (`Stdio::null()`)
-/// - stdout and stderr are piped and collected (and streamed to `progress`)
-/// - On Unix the child gets `process_group(0)` and cancellation/timeout sends
-///   SIGTERM to `-pgid`, waits up to 2s, then SIGKILL.
-/// - On Windows the child is assigned to a Job Object with
-///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; cancellation/timeout calls
-///   `TerminateJobObject`, and closing the handle reaps any stragglers.
+/// - stdout and stderr are piped, UTF-8 decoded cleanly across chunk boundaries,
+///   memory-bounded at [`MAX_SHELL_CAPTURE_BYTES`] per stream, and streamed to `progress`
+/// - On Unix prefers `bash` (falling back to `/bin/sh`) with `process_group(0)`
+///   and cancellation/timeout sending SIGTERM -> 2s grace -> SIGKILL to `-pgid`.
 pub async fn run_shell_command(
     cmd: &str,
     cwd: &Path,
@@ -310,8 +464,23 @@ pub async fn run_shell_command(
         }
     };
 
-    let out_task = spawn_reader(stdout, call_id.to_string(), progress.clone());
-    let err_task = spawn_reader(stderr, call_id.to_string(), progress);
+    let combined = Arc::new(Mutex::new(CombinedBuffer::new(
+        MAX_SHELL_CAPTURE_BYTES.saturating_mul(2),
+    )));
+    let out_task = spawn_reader(
+        stdout,
+        call_id.to_string(),
+        progress.clone(),
+        Arc::clone(&combined),
+        MAX_SHELL_CAPTURE_BYTES,
+    );
+    let err_task = spawn_reader(
+        stderr,
+        call_id.to_string(),
+        progress,
+        Arc::clone(&combined),
+        MAX_SHELL_CAPTURE_BYTES,
+    );
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut status: Option<ExitStatus> = None;
@@ -349,8 +518,6 @@ pub async fn run_shell_command(
             drop(job.take());
         }
     } else if status.is_some() {
-        // Child exited cleanly; close the Windows job so any lingering
-        // descendants holding pipes are terminated and readers can finish.
         #[cfg(windows)]
         drop(job.take());
     }
@@ -361,7 +528,7 @@ pub async fn run_shell_command(
         (out, err)
     });
 
-    let mut readers_done: Option<(io::Result<Vec<u8>>, io::Result<Vec<u8>>)> = None;
+    let mut readers_done: Option<(io::Result<StreamCapture>, io::Result<StreamCapture>)> = None;
     if !canceled && !timed_out {
         let remaining = deadline.saturating_duration_since(Instant::now());
         tokio::select! {
@@ -396,19 +563,42 @@ pub async fn run_shell_command(
         Some(pair) => pair,
         None => match tokio::time::timeout(READER_GRACE, readers).await {
             Ok(pair) => pair,
-            Err(_) => (Ok(Vec::new()), Ok(Vec::new())),
+            Err(_) => (
+                Ok(StreamCapture {
+                    text: String::new(),
+                    dropped_bytes: 0,
+                }),
+                Ok(StreamCapture {
+                    text: String::new(),
+                    dropped_bytes: 0,
+                }),
+            ),
         },
     };
-    let stdout_bytes = out_res?;
-    let stderr_bytes = err_res?;
+    let stdout_cap = out_res?;
+    let stderr_cap = err_res?;
 
     if status.is_none() {
         status = Some(child.wait().await?);
     }
 
+    let (combined_text, combined_dropped) = match combined.lock() {
+        Ok(mut guard) => (std::mem::take(&mut guard.text), guard.dropped_bytes),
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            (std::mem::take(&mut guard.text), guard.dropped_bytes)
+        }
+    };
+    let truncated_bytes = stdout_cap
+        .dropped_bytes
+        .saturating_add(stderr_cap.dropped_bytes)
+        .max(combined_dropped);
+
     Ok(ShellResult {
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: stdout_cap.text,
+        stderr: stderr_cap.text,
+        combined: combined_text,
+        truncated_bytes,
         exit_code: status.and_then(|s| s.code()),
         timed_out,
         canceled,

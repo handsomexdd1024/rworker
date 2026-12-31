@@ -9,9 +9,10 @@ use rworker_core::{
     format_elapsed, format_tokens, ResponsesDriverFactory, RuntimeManager, RuntimeOverrides,
 };
 use rworker_wire::{
-    ApprovalDecision, HistoryReplayMode, IpcContentBlock, IpcError, IpcOutbound, IpcPromptInput,
-    IpcPromptResult, IpcRequest, IpcSessionConfig, IpcTimelineItem, IpcToolCallDetail,
-    IpcToolCallStatus, NormalizedUsage, SessionEventPayload, IPC_PROTOCOL_VERSION,
+    default_config_file, ApprovalDecision, HistoryReplayMode, IpcContentBlock, IpcError,
+    IpcOutbound, IpcPromptInput, IpcPromptResult, IpcRequest, IpcSessionConfig, IpcTimelineItem,
+    IpcToolCallDetail, IpcToolCallStatus, NormalizedUsage, SessionEventPayload,
+    IPC_PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 use uuid_fallback::new_session_id;
@@ -168,11 +169,13 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
     let _ = std::fs::create_dir_all(&temp_transcripts);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<IpcOutbound>();
+    let config_file = args.config.unwrap_or_else(default_config_file);
     let overrides = RuntimeOverrides {
         upstream_base_url: args.upstream,
         bili_proxy_url: args.bili,
         api_protocol: args.api_protocol,
         default_model: args.model.clone(),
+        config_file: Some(config_file),
         ..RuntimeOverrides::default()
     };
 

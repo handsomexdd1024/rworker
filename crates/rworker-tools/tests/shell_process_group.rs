@@ -398,4 +398,59 @@ async fn registry_bash_large_output_truncates_shell_detail_and_spills() {
     assert!(spilled.contains("bash-line-0000-"));
     assert!(spilled.contains("bash-line-1199-"));
     assert!(spilled.chars().count() > 32_000);
+    assert!(result.truncated);
+    assert_eq!(
+        result.spill_path.as_deref(),
+        Some(spill_path.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn shell_supports_bashisms_and_preserves_multibyte_utf8_across_chunks() {
+    let dir = tempfile::tempdir().expect("cwd");
+    let cwd = dir.path();
+    let spill_dir = tempfile::tempdir().expect("spill");
+    let ctx = make_ctx(cwd, spill_dir.path(), "session-utf8");
+    let registry = BuiltInToolRegistry::new();
+
+    // Emit >24 KiB of 3-byte UTF-8 characters so reads straddle 8 KiB buffers.
+    let res = run_shell_command(
+        "if [[ -n \"${BASH_VERSION:-}\" ]]; then printf 'bash-yes\\n'; fi; i=0; while [ \"$i\" -lt 300 ]; do printf '你好世界你好世界你好世界你好世界你好世界你好世界你好世界你好世界\\n'; i=$((i+1)); done",
+        cwd,
+        &BTreeMap::new(),
+        10_000,
+        CancellationToken::new(),
+        "cid-utf8",
+        None,
+    )
+    .await
+    .expect("utf8 shell run");
+    assert_eq!(res.exit_code, Some(0));
+    assert!(
+        !res.stdout.contains('\u{FFFD}'),
+        "spurious replacement char in stdout"
+    );
+    assert!(
+        !res.combined.contains('\u{FFFD}'),
+        "spurious replacement char in combined"
+    );
+    if Path::new("/bin/bash").is_file() || Path::new("/usr/bin/bash").is_file() {
+        assert!(res.stdout.starts_with("bash-yes\n"));
+    }
+
+    // Interleaved stdout/stderr ordering is preserved in bash tool output.
+    let interleaved = registry
+        .execute(
+            &make_call(
+                "bash",
+                json!({"command": "printf 'step1\\n'; sleep 0.05; printf 'err2\\n' >&2; sleep 0.05; printf 'step3\\n'"}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert_success(&interleaved, "interleaved bash");
+    let p1 = interleaved.output.find("step1").expect("step1");
+    let p2 = interleaved.output.find("err2").expect("err2");
+    let p3 = interleaved.output.find("step3").expect("step3");
+    assert!(p1 < p2 && p2 < p3, "expected chronological interleaving: {:?}", interleaved.output);
 }

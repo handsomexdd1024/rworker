@@ -688,29 +688,173 @@ fn chat_completions_endpoint_normalizes_bili_and_rejects_protocol_mismatch() {
 }
 
 #[test]
+fn anthropic_messages_endpoint_aliases_suffix_mismatch_and_bili_rewrite() {
+    // Protocol spelling and endpoint path.
+    let anthropic = rworker_wire::ApiProtocol::AnthropicMessages;
+    assert_eq!(anthropic.as_str(), "anthropic-messages");
+    assert_eq!(anthropic.endpoint_path(), "/v1/messages");
+    for alias in [
+        "anthropic-messages",
+        "ANTHROPIC_MESSAGES",
+        "  anthropic  ",
+        "messages",
+        "anthropic_messages",
+    ] {
+        assert_eq!(
+            alias.parse::<rworker_wire::ApiProtocol>().unwrap(),
+            anthropic,
+            "alias {alias}"
+        );
+    }
+    assert_eq!(
+        "messages".parse::<rworker_wire::ApiProtocol>().unwrap().as_str(),
+        "anthropic-messages"
+    );
+    assert_eq!(
+        "not-a-protocol"
+            .parse::<rworker_wire::ApiProtocol>()
+            .unwrap_err(),
+        "unsupported API protocol 'not-a-protocol': expected responses, chat-completions, or anthropic-messages"
+    );
+    assert_eq!(
+        "  bogus  "
+            .parse::<rworker_wire::ApiProtocol>()
+            .unwrap_err(),
+        "unsupported API protocol 'bogus': expected responses, chat-completions, or anthropic-messages"
+    );
+
+    // Endpoint resolution normalizes /v1 and /v1/messages suffixes.
+    assert_eq!(
+        resolve_anthropic_messages_endpoint(DEFAULT_UPSTREAM_BASE_URL, None).unwrap(),
+        "https://llmgw.byr.ink/v1/messages"
+    );
+    for upstream in [
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/",
+        "https://api.anthropic.com/v1",
+        "https://api.anthropic.com/v1/",
+        "https://api.anthropic.com/v1/messages",
+        "https://api.anthropic.com/v1/messages/",
+        "  https://api.anthropic.com/v1/messages  ",
+    ] {
+        assert_eq!(
+            resolve_anthropic_messages_endpoint(upstream, None).unwrap(),
+            "https://api.anthropic.com/v1/messages",
+            "upstream {upstream}"
+        );
+        assert_eq!(
+            resolve_api_endpoint(upstream, None, anthropic).unwrap(),
+            "https://api.anthropic.com/v1/messages"
+        );
+    }
+
+    // All three protocol endpoint suffixes are mutually exclusive.
+    let resolve_responses: fn(&str, Option<&str>) -> Result<String, WireError> =
+        resolve_responses_endpoint;
+    let resolve_chat: fn(&str, Option<&str>) -> Result<String, WireError> =
+        resolve_chat_completions_endpoint;
+    let resolve_anthropic: fn(&str, Option<&str>) -> Result<String, WireError> =
+        resolve_anthropic_messages_endpoint;
+    let cases = [
+        (
+            resolve_responses,
+            "https://example.com/v1/chat/completions",
+            "upstream ends with /v1/chat/completions, which is incompatible with apiProtocol 'responses'",
+        ),
+        (
+            resolve_responses,
+            "https://example.com/v1/messages",
+            "upstream ends with /v1/messages, which is incompatible with apiProtocol 'responses'",
+        ),
+        (
+            resolve_chat,
+            "https://example.com/v1/responses",
+            "upstream ends with /v1/responses, which is incompatible with apiProtocol 'chat-completions'",
+        ),
+        (
+            resolve_chat,
+            "https://example.com/v1/messages",
+            "upstream ends with /v1/messages, which is incompatible with apiProtocol 'chat-completions'",
+        ),
+        (
+            resolve_anthropic,
+            "https://example.com/v1/responses",
+            "upstream ends with /v1/responses, which is incompatible with apiProtocol 'anthropic-messages'",
+        ),
+        (
+            resolve_anthropic,
+            "https://example.com/v1/chat/completions",
+            "upstream ends with /v1/chat/completions, which is incompatible with apiProtocol 'anthropic-messages'",
+        ),
+    ];
+    for (resolve, upstream, expected) in cases {
+        let err = resolve(upstream, None).unwrap_err();
+        assert_eq!(err.to_string(), format!("invalid url: {expected}"));
+    }
+
+    // bili rewrite and double-/bili/ guard.
+    assert_eq!(
+        resolve_anthropic_messages_endpoint(
+            DEFAULT_UPSTREAM_BASE_URL,
+            Some(DEFAULT_BILI_PROXY_URL)
+        )
+        .unwrap(),
+        "http://127.0.0.1:8787/bili/https://llmgw.byr.ink/v1/messages"
+    );
+    assert_eq!(
+        resolve_anthropic_messages_endpoint(
+            "https://api.anthropic.com/v1",
+            Some("http://127.0.0.1:8787/bili/")
+        )
+        .unwrap(),
+        "http://127.0.0.1:8787/bili/https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(
+        resolve_anthropic_messages_endpoint(
+            "https://api.anthropic.com/v1/messages",
+            Some("http://127.0.0.1:8787/bili")
+        )
+        .unwrap(),
+        "http://127.0.0.1:8787/bili/https://api.anthropic.com/v1/messages"
+    );
+    let wrapped =
+        "http://127.0.0.1:8787/bili/https://api.anthropic.com/v1/messages";
+    for bili in [
+        Some("http://127.0.0.1:8787"),
+        Some("http://127.0.0.1:8787/bili"),
+        Some("http://127.0.0.1:8787/bili/"),
+    ] {
+        let endpoint = resolve_anthropic_messages_endpoint(wrapped, bili).unwrap();
+        assert_eq!(endpoint, wrapped);
+        assert_eq!(endpoint.matches("/bili/").count(), 1);
+    }
+    let wrapped_v1 = "http://127.0.0.1:8787/bili/https://api.anthropic.com/v1";
+    assert_eq!(
+        resolve_anthropic_messages_endpoint(wrapped_v1, Some("http://127.0.0.1:8787")).unwrap(),
+        wrapped
+    );
+    for bili in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            resolve_anthropic_messages_endpoint("https://api.anthropic.com", bili).unwrap(),
+            "https://api.anthropic.com/v1/messages"
+        );
+    }
+
+    // Invalid URLs are rejected.
+    assert!(resolve_anthropic_messages_endpoint("", None).is_err());
+    assert!(resolve_anthropic_messages_endpoint("ftp://example.com", None).is_err());
+    assert!(resolve_anthropic_messages_endpoint("https://api.anthropic.com", Some("not a url")).is_err());
+}
+
+#[test]
 fn catalog_modes_thinking_and_frozen_tools_match_frozen_contract() {
-    let models = default_responses_models();
-    assert_eq!(models.len(), 7);
-    let default_model = models
-        .iter()
-        .find(|m| m.is_default == Some(true))
-        .expect("default model");
-    assert_eq!(default_model.id, DEFAULT_MODEL_ID);
     assert_eq!(DEFAULT_MODEL_ID, "byr/deepseek-v4.1-flash-coder");
     assert_eq!(DEFAULT_MODE_ID, "ask");
     assert_eq!(DEFAULT_THINKING_OPTION_ID, "medium");
-    for model in &models {
-        assert!(!model.id.to_ascii_lowercase().contains("claude"));
-        assert!(!model.id.to_ascii_lowercase().contains("anthropic"));
-        let thinking = model.thinking_options.as_ref().expect("thinking options");
-        let ids: Vec<&str> = thinking.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["none", "low", "medium", "high", "xhigh"]);
-        assert_eq!(
-            thinking.iter().find(|t| t.is_default == Some(true)).map(|t| t.id.as_str()),
-            Some("medium")
-        );
-        assert_eq!(model.default_thinking_option_id.as_deref(), Some("medium"));
-    }
+    assert_eq!(
+        default_config_file().file_name().and_then(|s| s.to_str()),
+        Some(CONFIG_FILE_NAME)
+    );
 
     let modes = default_modes();
     let mode_ids: Vec<&str> = modes.iter().map(|m| m.id.as_str()).collect();
@@ -722,6 +866,19 @@ fn catalog_modes_thinking_and_frozen_tools_match_frozen_contract() {
         .map(|t| t.id.as_str())
         .collect();
     assert_eq!(thinking_ids, vec!["none", "low", "medium", "high", "xhigh"]);
+    assert_eq!(
+        thinking_options
+            .iter()
+            .map(|option| option.effort.as_deref())
+            .collect::<Vec<_>>(),
+        vec![
+            Some("none"),
+            Some("low"),
+            Some("medium"),
+            Some("high"),
+            Some("xhigh"),
+        ]
+    );
 
     // freeze_responses_tools emits flat Responses function tools with strict:false.
     let tools = vec![
