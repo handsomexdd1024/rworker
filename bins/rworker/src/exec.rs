@@ -171,6 +171,7 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
     let overrides = RuntimeOverrides {
         upstream_base_url: args.upstream,
         bili_proxy_url: args.bili,
+        api_protocol: args.api_protocol,
         default_model: args.model.clone(),
         ..RuntimeOverrides::default()
     };

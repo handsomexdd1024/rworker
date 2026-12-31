@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use crate::error::WireError;
 use crate::ipc::{IpcMode, IpcModel, IpcThinkingOption};
@@ -9,6 +10,46 @@ pub const DEFAULT_BILI_PROXY_URL: &str = "http://127.0.0.1:8787";
 pub const DEFAULT_MODEL_ID: &str = "byr/deepseek-v4.1-flash-coder";
 pub const DEFAULT_MODE_ID: &str = "ask";
 pub const DEFAULT_THINKING_OPTION_ID: &str = "medium";
+
+/// OpenAI-compatible wire protocol used for model requests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ApiProtocol {
+    #[default]
+    Responses,
+    ChatCompletions,
+}
+
+impl ApiProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ChatCompletions => "chat-completions",
+        }
+    }
+
+    const fn endpoint_path(self) -> &'static str {
+        match self {
+            Self::Responses => "/v1/responses",
+            Self::ChatCompletions => "/v1/chat/completions",
+        }
+    }
+}
+
+impl FromStr for ApiProtocol {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "responses" => Ok(Self::Responses),
+            "chat" | "chat-completions" | "chatcompletions" => Ok(Self::ChatCompletions),
+            _ => Err(format!(
+                "unsupported API protocol '{}': expected responses or chat-completions",
+                raw.trim()
+            )),
+        }
+    }
+}
 
 /// Default reasoning effort options advertised by OpenAI Responses models.
 pub fn default_thinking_options() -> Vec<IpcThinkingOption> {
@@ -137,11 +178,22 @@ pub fn default_modes() -> Vec<IpcMode> {
     ]
 }
 
-/// Strips trailing `/`, `/v1/responses`, or `/v1` suffixes to yield the upstream base URL.
-fn normalize_upstream_base(raw: &str) -> Result<String, WireError> {
+/// Strips trailing `/`, the selected full endpoint, or `/v1` to yield the upstream base URL.
+fn normalize_upstream_base(raw: &str, protocol: ApiProtocol) -> Result<String, WireError> {
     validate_http_url(raw)?;
     let mut base = raw.trim().trim_end_matches('/');
-    if let Some(stripped) = base.strip_suffix("/v1/responses") {
+    let selected_suffix = protocol.endpoint_path();
+    let other_suffix = match protocol {
+        ApiProtocol::Responses => ApiProtocol::ChatCompletions.endpoint_path(),
+        ApiProtocol::ChatCompletions => ApiProtocol::Responses.endpoint_path(),
+    };
+    if base.ends_with(other_suffix) {
+        return Err(WireError::InvalidUrl(format!(
+            "upstream ends with {other_suffix}, which is incompatible with apiProtocol '{}'",
+            protocol.as_str()
+        )));
+    }
+    if let Some(stripped) = base.strip_suffix(selected_suffix) {
         base = stripped.trim_end_matches('/');
     } else if let Some(stripped) = base.strip_suffix("/v1") {
         base = stripped.trim_end_matches('/');
@@ -150,14 +202,19 @@ fn normalize_upstream_base(raw: &str) -> Result<String, WireError> {
     Ok(base.to_string())
 }
 
-/// Resolves the target OpenAI Responses endpoint URL, optionally rewriting through `bili`.
+/// Resolves the selected OpenAI endpoint URL, optionally rewriting through `bili`.
 ///
 /// Prevents double `/bili/` segments when `upstream` is already routed through `bili`
 /// or when `bili` already ends with `/bili`.
-pub fn resolve_responses_endpoint(upstream: &str, bili: Option<&str>) -> Result<String, WireError> {
-    let base = normalize_upstream_base(upstream)?;
+pub fn resolve_api_endpoint(
+    upstream: &str,
+    bili: Option<&str>,
+    protocol: ApiProtocol,
+) -> Result<String, WireError> {
+    let base = normalize_upstream_base(upstream, protocol)?;
+    let endpoint_path = protocol.endpoint_path();
     match bili.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(format!("{base}/v1/responses")),
+        None => Ok(format!("{base}{endpoint_path}")),
         Some(raw_bili) => {
             validate_http_url(raw_bili)?;
             let bili_trim = raw_bili.trim_end_matches('/');
@@ -168,12 +225,25 @@ pub fn resolve_responses_endpoint(upstream: &str, bili: Option<&str>) -> Result<
             };
             let already_wrapped = format!("{bili_prefix}/");
             if base.starts_with(&already_wrapped) {
-                Ok(format!("{base}/v1/responses"))
+                Ok(format!("{base}{endpoint_path}"))
             } else {
-                Ok(format!("{bili_prefix}/{base}/v1/responses"))
+                Ok(format!("{bili_prefix}/{base}{endpoint_path}"))
             }
         }
     }
+}
+
+/// Resolves an OpenAI Responses endpoint. Kept as the backward-compatible default.
+pub fn resolve_responses_endpoint(upstream: &str, bili: Option<&str>) -> Result<String, WireError> {
+    resolve_api_endpoint(upstream, bili, ApiProtocol::Responses)
+}
+
+/// Resolves an OpenAI Chat Completions endpoint.
+pub fn resolve_chat_completions_endpoint(
+    upstream: &str,
+    bili: Option<&str>,
+) -> Result<String, WireError> {
+    resolve_api_endpoint(upstream, bili, ApiProtocol::ChatCompletions)
 }
 
 /// Returns true if `url` targets a loopback host (`localhost`, `127.0.0.0/8`, or `::1`).

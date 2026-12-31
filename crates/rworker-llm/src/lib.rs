@@ -1,4 +1,4 @@
-//! OpenAI Responses API (`/v1/responses`) HTTP + SSE driver.
+//! OpenAI Responses and Chat Completions HTTP + SSE drivers.
 //!
 //! Request bodies are assembled without `serde_json::Map`/`Value` intermediate
 //! structures so key order, `frozen_tools_raw`, `FunctionCall.arguments_raw`,
@@ -29,6 +29,10 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Error as JsonError, Value};
 use tokio_util::sync::CancellationToken;
+
+mod chat_completions;
+
+pub use chat_completions::{ChatCompletionsClientConfig, ChatCompletionsDriver};
 
 const SSE_INCLUDE: &str = "reasoning.encrypted_content";
 const DEFAULT_BACKOFF_BASE_MS: u64 = 200;

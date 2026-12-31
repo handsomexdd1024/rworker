@@ -7,6 +7,7 @@ use rworker_wire::{
     validate_http_url, IpcCatalog, IpcConfigChanges, IpcConfigState, IpcMode, IpcModel,
     IpcSessionConfig, IpcThinkingOption, NullablePatch, RworkerError, DEFAULT_BILI_PROXY_URL,
     DEFAULT_MODEL_ID, DEFAULT_MODE_ID, DEFAULT_THINKING_OPTION_ID, DEFAULT_UPSTREAM_BASE_URL,
+    ApiProtocol,
 };
 use serde_json::Value;
 
@@ -15,6 +16,7 @@ use serde_json::Value;
 pub struct RuntimeOverrides {
     pub upstream_base_url: Option<String>,
     pub bili_proxy_url: Option<String>,
+    pub api_protocol: Option<ApiProtocol>,
     pub default_model: Option<String>,
     pub throttle_interval_ms: Option<u64>,
     pub spill_root_dir: Option<std::path::PathBuf>,
@@ -23,12 +25,13 @@ pub struct RuntimeOverrides {
     pub max_retries: Option<u32>,
 }
 
-/// Resolved endpoint and credential settings for `ResponsesDriver`.
+/// Resolved protocol, endpoint, and credential settings for the OpenAI drivers.
 #[derive(Clone)]
 pub struct ResolvedEndpointConfig {
     pub upstream_base_url: String,
     pub bili_proxy_url: Option<String>,
     pub api_key: Option<String>,
+    pub api_protocol: ApiProtocol,
 }
 
 impl std::fmt::Debug for ResolvedEndpointConfig {
@@ -37,6 +40,7 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("upstream_base_url", &self.upstream_base_url)
             .field("bili_proxy_url", &self.bili_proxy_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_protocol", &self.api_protocol)
             .finish()
     }
 }
@@ -83,7 +87,41 @@ fn proc_env_var(key: &str) -> Option<String> {
     std::env::var(key).ok().and_then(|s| non_empty(Some(&s)))
 }
 
-/// Resolves upstream URL, `bili` proxy URL, and API key according to contract §5:
+fn resolve_api_protocol(
+    overrides: &RuntimeOverrides,
+    provider_options: &BTreeMap<String, Value>,
+    session_env: &BTreeMap<String, String>,
+) -> Result<ApiProtocol, RworkerError> {
+    if let Some(protocol) = overrides.api_protocol {
+        return Ok(protocol);
+    }
+    if let Some(value) = provider_options.get("apiProtocol") {
+        return match value {
+            Value::Null => resolve_api_protocol_env(session_env),
+            Value::String(raw) => raw.parse().map_err(RworkerError::Config),
+            _ => Err(RworkerError::Config(
+                "providerOptions.apiProtocol must be a string or null".to_string(),
+            )),
+        };
+    }
+    resolve_api_protocol_env(session_env)
+}
+
+fn resolve_api_protocol_env(
+    session_env: &BTreeMap<String, String>,
+) -> Result<ApiProtocol, RworkerError> {
+    if let Some(raw) = env_var(session_env, "RWORKER_API_PROTOCOL") {
+        return raw.parse().map_err(RworkerError::Config);
+    }
+    if let Some(raw) = proc_env_var("RWORKER_API_PROTOCOL") {
+        return raw.parse().map_err(RworkerError::Config);
+    }
+    Ok(ApiProtocol::Responses)
+}
+
+/// Resolves protocol, upstream URL, `bili` proxy URL, and API key:
+/// - `api_protocol`: CLI `--api-protocol` -> `providerOptions.apiProtocol` ->
+///   `session.env.RWORKER_API_PROTOCOL` -> process env -> Responses.
 /// - `upstream_base_url`: CLI `--upstream` -> `providerOptions.upstreamBaseUrl` ->
 ///   `session.env.{RWORKER_UPSTREAM_URL,OPENAI_BASE_URL}` -> process env ->
 ///   `DEFAULT_UPSTREAM_BASE_URL`.
@@ -97,6 +135,7 @@ pub fn resolve_endpoint_config(
     provider_options: &BTreeMap<String, Value>,
     session_env: &BTreeMap<String, String>,
 ) -> Result<ResolvedEndpointConfig, RworkerError> {
+    let api_protocol = resolve_api_protocol(overrides, provider_options, session_env)?;
     let upstream_base_url = non_empty(overrides.upstream_base_url.as_deref())
         .or_else(|| opt_str_from_map(provider_options, "upstreamBaseUrl"))
         .or_else(|| env_var(session_env, "RWORKER_UPSTREAM_URL"))
@@ -147,6 +186,7 @@ pub fn resolve_endpoint_config(
         upstream_base_url,
         bili_proxy_url,
         api_key,
+        api_protocol,
     })
 }
 

@@ -159,7 +159,7 @@ function extractModels(primary: unknown, fallback: unknown): ExtractedModels {
     if (isAnthropicModelId(model.id)) {
       throw new RworkerMappingError(
         "unsupported_model",
-        `Anthropic model "${model.id}" is not supported; rworker exposes only OpenAI Responses models`,
+        `Anthropic model "${model.id}" is not supported; rworker exposes OpenAI-compatible models`,
       );
     }
     models.push(model);

@@ -15,7 +15,7 @@ use rworker_core::{
 };
 use rworker_llm::{LlmDriver, LlmError, LlmRequest, LlmStreamEvent};
 use rworker_wire::{
-    AssistantItem, HistoryReplayMode, IpcContentBlock, IpcMcpServerConfig, IpcOutbound,
+    ApiProtocol, AssistantItem, HistoryReplayMode, IpcContentBlock, IpcMcpServerConfig, IpcOutbound,
     IpcPersistence, IpcPersistenceData, IpcPromptInput, IpcPromptResult, IpcRequest,
     IpcSessionConfig, IpcTimelineItem, IpcToolCallDetail, NormalizedUsage, SessionEventPayload,
     SessionHeader, TranscriptRecord, TurnEntry, UserContentPart, IPC_PROTOCOL_VERSION,
@@ -1428,6 +1428,113 @@ fn f8_f9_f10_unit_regressions() {
         detect_builtin_spill(&prefix_then_real, root, "call_1"),
         (true, Some("/tmp/rworker-spill/sess/call_1.log".to_string()))
     );
+}
+
+#[test]
+fn api_protocol_resolution_precedence_and_validation() {
+    let default_endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(default_endpoint.api_protocol, ApiProtocol::Responses);
+
+    let responses_env = BTreeMap::from([(
+        "RWORKER_API_PROTOCOL".to_string(),
+        "responses".to_string(),
+    )]);
+    let provider_chat = BTreeMap::from([("apiProtocol".to_string(), json!("chat-completions"))]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &provider_chat,
+        &responses_env,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
+
+    let chat_env = BTreeMap::from([(
+        "RWORKER_API_PROTOCOL".to_string(),
+        "chat-completions".to_string(),
+    )]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &BTreeMap::new(),
+        &chat_env,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
+
+    let provider_chat_compat =
+        BTreeMap::from([("apiProtocol".to_string(), json!("chat_completions"))]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &provider_chat_compat,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
+
+    let provider_responses = BTreeMap::from([("apiProtocol".to_string(), json!("responses"))]);
+    for (cli_protocol, options, env) in [
+        (ApiProtocol::Responses, &provider_chat, &chat_env),
+        (ApiProtocol::ChatCompletions, &provider_responses, &responses_env),
+    ] {
+        let endpoint = resolve_endpoint_config(
+            &RuntimeOverrides {
+                api_protocol: Some(cli_protocol),
+                ..Default::default()
+            },
+            options,
+            env,
+        )
+        .unwrap();
+        assert_eq!(endpoint.api_protocol, cli_protocol);
+    }
+
+    let invalid_value = BTreeMap::from([("apiProtocol".to_string(), json!("messages"))]);
+    let error = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &invalid_value,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unsupported API protocol 'messages'"));
+
+    let invalid_type = BTreeMap::from([("apiProtocol".to_string(), json!(42))]);
+    let error = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &invalid_type,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "config error: providerOptions.apiProtocol must be a string or null"
+    );
+
+    let invalid_env = BTreeMap::from([(
+        "RWORKER_API_PROTOCOL".to_string(),
+        "invalid-protocol".to_string(),
+    )]);
+    let error = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &BTreeMap::new(),
+        &invalid_env,
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("unsupported API protocol 'invalid-protocol'"));
+
+    let provider_null = BTreeMap::from([("apiProtocol".to_string(), Value::Null)]);
+    let endpoint = resolve_endpoint_config(
+        &RuntimeOverrides::default(),
+        &provider_null,
+        &chat_env,
+    )
+    .unwrap();
+    assert_eq!(endpoint.api_protocol, ApiProtocol::ChatCompletions);
 }
 
 // ---------------------------------------------------------------------------

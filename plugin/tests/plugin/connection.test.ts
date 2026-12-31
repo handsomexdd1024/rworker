@@ -53,6 +53,7 @@ const FULL_OPEN_CONFIG: ProviderSessionConfig = {
   },
   providerOptions: {
     appendSystemPrompt: "Follow the repo rules",
+    apiProtocol: "chat-completions",
     models: [
       {
         id: "byr/deepseek-v4.1-flash-coder",
@@ -228,6 +229,7 @@ test("session.open maps full config, persistence, replay, and models overlay wit
     assert.equal(state.mode, "code");
     assert.equal(state.thinkingOption, "high");
     assert.equal(state.providerOptions?.customOption, "kept-value");
+    assert.equal(state.providerOptions?.apiProtocol, "chat-completions");
     assert.equal(state.providerOptions?.upstreamBaseUrl, "https://upstream.example/v1");
     assert.equal(state.providerOptions?.biliProxyUrl, "https://proxy.example/v1");
     assert.equal(state.providerOptions?.biliAttach, true);
@@ -294,6 +296,7 @@ test("session.open maps full config, persistence, replay, and models overlay wit
     assert.equal("appendSystemPrompt" in sentProviderOptions, false);
     assert.equal(sentProviderOptions.apiKey, "sk-test-secret-987654");
     assert.equal(sentProviderOptions.customOption, "kept-value");
+    assert.equal(sentProviderOptions.apiProtocol, "chat-completions");
     assert.equal(sentProviderOptions.upstreamBaseUrl, "https://upstream.example/v1");
     assert.equal(sentProviderOptions.biliProxyUrl, "https://proxy.example/v1");
     assert.equal(sentProviderOptions.biliAttach, true);

@@ -1,9 +1,9 @@
 # Local Install & Smoke Check Guide
 
-This guide installs `rworker` and the `rworker-direct` Paseo plugin locally and verifies the OpenAI Responses (`/v1/responses`) path through `bili@dsh.service` on `127.0.0.1:8787`.
+This guide installs `rworker` and the `rworker-direct` Paseo plugin locally and verifies the selected OpenAI Responses (default) or OpenAI-compatible Chat Completions path through `bili@dsh.service` on `127.0.0.1:8787`.
 
 > **Safety Boundaries**
-> - Supports **OpenAI Responses (`/v1/responses`) only** (no Anthropic provider or `anthropic/*` models).
+> - Supports **OpenAI Responses (`/v1/responses`, default)** and **OpenAI-compatible Chat Completions (`/v1/chat/completions`)**; there is no Anthropic provider or `anthropic/*` model support.
 > - Uses `127.0.0.1:8787` (`bili@dsh.service`) only. Do **not** bind or route through `:8788` or `:8789`.
 > - Back up `~/.local/share/paseo/config.json` before editing it manually. Automated tools/agents must never edit it or restart the Paseo daemon directly.
 
@@ -34,7 +34,7 @@ rworker catalog | head -n 40
 
 Merge the following redacted snippet into `~/.local/share/paseo/config.json` (do **not** commit real API keys). If plugins are currently disabled in your config, also ensure top-level `"pluginsEnabled": true` is set.
 
-Keep `biliProxyUrl` on `http://127.0.0.1:8787` (never `:8788` / `:8789`), and use `byr/*` OpenAI Responses models only. The 7 default `byr/*` models are built into `rworker`'s catalog, so list string IDs under `shownModels` (NOT `options.models`):
+Keep `biliProxyUrl` on `http://127.0.0.1:8787` (never `:8788` / `:8789`), and use `byr/*` OpenAI-compatible models. The 7 default `byr/*` models are built into `rworker`'s catalog, so list string IDs under `shownModels` (NOT `options.models`). `apiProtocol` is optional and defaults to `responses` when no CLI, provider, or environment selection exists:
 
 ```json
 {
@@ -55,6 +55,7 @@ Keep `biliProxyUrl` on `http://127.0.0.1:8787` (never `:8788` / `:8789`), and us
         "options": {
           "upstreamBaseUrl": "https://llmgw.byr.ink",
           "biliProxyUrl": "http://127.0.0.1:8787",
+          "apiProtocol": "responses",
           "apiKey": "<YOUR_UPSTREAM_API_KEY>"
         }
       }
@@ -68,12 +69,14 @@ To add or override custom models via `options.models`, each entry **must** be a 
 ```json
 "models": [
   {
-    "id": "byr/custom-responses-model",
-    "label": "Custom Responses Model",
+    "id": "byr/custom-model",
+    "label": "Custom Model",
     "contextWindowMaxTokens": 128000
   }
 ]
 ```
+
+To select Chat Completions, set `"apiProtocol": "chat-completions"` (`chat_completions` is also accepted) or `RWORKER_API_PROTOCOL=chat-completions`. Explicit protocol precedence is **CLI `--api-protocol` → `options.apiProtocol` → session `env.RWORKER_API_PROTOCOL` → process `RWORKER_API_PROTOCOL` → Responses**. Chat uses `<upstream>/v1/chat/completions`, or `http://127.0.0.1:8787/bili/<upstream>/v1/chat/completions` through the default bili proxy. Both protocols replay full history rather than `previous_response_id`; Chat groups visible assistant output/tool calls into `messages`, wraps function definitions under `function`, omits reasoning items from subsequent Chat replay, and normalizes `prompt_tokens`/`completion_tokens` usage instead of Responses `input_tokens`/`output_tokens`. See `docs/ARCHITECTURE.md` for the exact wire mappings.
 
 Alternatively, export credentials via environment variables (`RWORKER_API_KEY` or `OPENAI_API_KEY`, `RWORKER_UPSTREAM_URL`, `BILLION_CONTEXT_ATTACH=http://127.0.0.1:8787`) and omit `apiKey` from `options`.
 

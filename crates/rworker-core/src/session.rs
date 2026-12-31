@@ -9,13 +9,14 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use rworker_llm::{
-    LlmDriver, LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig, ResponsesDriver,
+    ChatCompletionsDriver, LlmDriver, LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig,
+    ResponsesDriver,
 };
 use rworker_mcp::McpManager;
 use rworker_tools::{resolve_skill_command, BuiltInToolRegistry, SkillMeta};
 use rworker_wire::{
-    ApprovalDecision, AssistantItem, IpcConfigChanges, IpcContentBlock, IpcError, IpcMetric,
-    IpcModel, IpcPersistence, IpcPersistenceData, IpcPromptInput, IpcPromptResult,
+    ApiProtocol, ApprovalDecision, AssistantItem, IpcConfigChanges, IpcContentBlock, IpcError,
+    IpcMetric, IpcModel, IpcPersistence, IpcPersistenceData, IpcPromptInput, IpcPromptResult,
     IpcTimelineItem, IpcToolCallDetail, IpcToolCallStatus, NormalizedUsage, RworkerError,
     SessionEventPayload, SpillConfig, ToolCall, TranscriptRecord, TurnEntry, UserContentPart,
 };
@@ -44,9 +45,12 @@ pub trait LlmDriverFactory: Send + Sync {
     ) -> Arc<dyn LlmDriver>;
 }
 
-/// Default factory constructing `ResponsesDriver` over the shared `reqwest` pools.
+/// Default factory constructing the selected OpenAI protocol driver over shared HTTP pools.
 #[derive(Debug, Default)]
 pub struct ResponsesDriverFactory;
+
+/// Protocol-neutral name for the default driver factory.
+pub type OpenAiDriverFactory = ResponsesDriverFactory;
 
 impl LlmDriverFactory for ResponsesDriverFactory {
     fn build(
@@ -63,7 +67,12 @@ impl LlmDriverFactory for ResponsesDriverFactory {
             max_retries: overrides.max_retries.unwrap_or(3),
             connect_timeout_ms: overrides.connect_timeout_ms.unwrap_or(15_000),
         };
-        Arc::new(ResponsesDriver::new(lo.clone(), ext.clone(), cfg))
+        match endpoint.api_protocol {
+            ApiProtocol::Responses => Arc::new(ResponsesDriver::new(lo.clone(), ext.clone(), cfg)),
+            ApiProtocol::ChatCompletions => {
+                Arc::new(ChatCompletionsDriver::new(lo.clone(), ext.clone(), cfg))
+            }
+        }
     }
 }
 

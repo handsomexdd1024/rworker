@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use rworker_wire::default_transcripts_dir;
+use rworker_wire::{default_transcripts_dir, ApiProtocol};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "rworker",
     version,
-    about = "Native OpenAI Responses harness and Paseo multiplexed runtime"
+    about = "Native OpenAI Responses/Chat Completions harness and Paseo runtime"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -41,9 +41,13 @@ struct ServeArgs {
     #[arg(long)]
     stdio: bool,
 
-    /// Override upstream OpenAI Responses base URL.
+    /// Override upstream OpenAI base URL (root, /v1, or full selected endpoint).
     #[arg(long)]
     upstream: Option<String>,
+
+    /// Select OpenAI wire protocol (responses or chat-completions).
+    #[arg(long)]
+    api_protocol: Option<ApiProtocol>,
 
     /// Override bili proxy URL (pass "off" or "false" to disable).
     #[arg(long)]
@@ -68,9 +72,13 @@ struct ExecArgs {
     #[arg(long)]
     model: Option<String>,
 
-    /// Override upstream OpenAI Responses base URL.
+    /// Override upstream OpenAI base URL (root, /v1, or full selected endpoint).
     #[arg(long)]
     upstream: Option<String>,
+
+    /// Select OpenAI wire protocol (responses or chat-completions).
+    #[arg(long)]
+    api_protocol: Option<ApiProtocol>,
 
     /// Override bili proxy URL (pass "off" or "false" to disable).
     #[arg(long)]
@@ -118,9 +126,13 @@ struct CatalogArgs {
 
 #[derive(Debug, Args)]
 struct DoctorArgs {
-    /// Override upstream OpenAI Responses base URL.
+    /// Override upstream OpenAI base URL (root, /v1, or full selected endpoint).
     #[arg(long)]
     upstream: Option<String>,
+
+    /// Select OpenAI wire protocol (responses or chat-completions) for diagnostics.
+    #[arg(long)]
+    api_protocol: Option<ApiProtocol>,
 
     /// Override bili proxy URL (pass "off" or "false" to disable).
     #[arg(long)]
@@ -155,6 +167,7 @@ async fn main() -> ExitCode {
             serve::run_serve_stdio(serve::ServeOptions {
                 upstream: args.upstream,
                 bili: args.bili,
+                api_protocol: args.api_protocol,
                 model: args.model,
                 transcripts_dir,
             })

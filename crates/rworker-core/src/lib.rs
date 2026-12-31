@@ -29,8 +29,8 @@ pub use metrics::{
     format_turn_metrics, now_millis, timestamp_iso8601,
 };
 pub use session::{
-    LlmDriverFactory, PendingSteer, ResponsesDriverFactory, SessionHandle, SessionMetricsState,
-    WarmSessionState,
+    LlmDriverFactory, OpenAiDriverFactory, PendingSteer, ResponsesDriverFactory, SessionHandle,
+    SessionMetricsState, WarmSessionState,
 };
 pub use throttle::{StreamThrottler, DEFAULT_THROTTLE_INTERVAL_MS};
 pub use transcript::{

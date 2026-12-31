@@ -725,7 +725,7 @@ export function createRworkerProvider(options: RworkerProviderOptions = {}): Pro
     id: "rworker",
     label: "rworker",
     description:
-      "Native rworker --stdio provider for Paseo (OpenAI Responses models only, single multiplexed child process).",
+      "Native rworker --stdio provider for Paseo (OpenAI Responses and Chat Completions, single multiplexed child process).",
     catalogRefresh: "on_demand",
     command: RWROKER_COMMAND,
     async getCatalogCacheKey(catalogOptions: ProviderCatalogOptions): Promise<string | undefined> {

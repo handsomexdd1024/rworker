@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rworker_core::{resolve_endpoint_config, RuntimeOverrides};
-use rworker_wire::{default_transcripts_dir, resolve_responses_endpoint};
+use rworker_wire::{default_transcripts_dir, resolve_api_endpoint, ApiProtocol};
 use serde_json::json;
 
 use crate::DoctorArgs;
@@ -48,12 +48,16 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
     let overrides = RuntimeOverrides {
         upstream_base_url: args.upstream,
         bili_proxy_url: args.bili,
+        api_protocol: args.api_protocol,
         ..RuntimeOverrides::default()
     };
 
     let endpoint = resolve_endpoint_config(&overrides, &BTreeMap::new(), &BTreeMap::new())?;
-    let resolved_url =
-        resolve_responses_endpoint(&endpoint.upstream_base_url, endpoint.bili_proxy_url.as_deref())?;
+    let resolved_url = resolve_api_endpoint(
+        &endpoint.upstream_base_url,
+        endpoint.bili_proxy_url.as_deref(),
+        endpoint.api_protocol,
+    )?;
     let transcripts_dir = std::env::var("RWORKER_TRANSCRIPTS_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -94,6 +98,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
     let env_report = json!({
         "RWORKER_UPSTREAM_URL": env_redacted_value("RWORKER_UPSTREAM_URL", false),
         "OPENAI_BASE_URL": env_redacted_value("OPENAI_BASE_URL", false),
+        "RWORKER_API_PROTOCOL": env_redacted_value("RWORKER_API_PROTOCOL", false),
         "BILLION_CONTEXT_ATTACH": env_redacted_value("BILLION_CONTEXT_ATTACH", false),
         "RWORKER_MODELS": env_redacted_value("RWORKER_MODELS", false),
         "RWORKER_TRANSCRIPTS_DIR": env_redacted_value("RWORKER_TRANSCRIPTS_DIR", false),
@@ -104,9 +109,15 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
     if args.json {
         let report = json!({
             "ok": bili_ok,
+            "apiProtocol": endpoint.api_protocol.as_str(),
             "upstreamBaseUrl": endpoint.upstream_base_url,
             "biliProxyUrl": endpoint.bili_proxy_url,
-            "resolvedResponsesEndpoint": resolved_url,
+            "resolvedEndpoint": resolved_url,
+            "resolvedResponsesEndpoint": if endpoint.api_protocol == ApiProtocol::Responses {
+                Some(resolved_url.clone())
+            } else {
+                None
+            },
             "apiKeyConfigured": endpoint.api_key.is_some(),
             "transcriptsDir": transcripts_dir.display().to_string(),
             "transcriptsDirExists": transcripts_dir.exists(),
@@ -123,13 +134,14 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<()> {
     } else {
         let mut buf = String::new();
         let _ = writeln!(buf, "rworker doctor");
+        let _ = writeln!(buf, "  api_protocol:       {}", endpoint.api_protocol.as_str());
         let _ = writeln!(buf, "  upstream_base_url:  {}", endpoint.upstream_base_url);
         let _ = writeln!(
             buf,
             "  bili_proxy_url:     {}",
             endpoint.bili_proxy_url.as_deref().unwrap_or("disabled")
         );
-        let _ = writeln!(buf, "  responses_endpoint: {}", resolved_url);
+        let _ = writeln!(buf, "  endpoint:           {}", resolved_url);
         let _ = writeln!(
             buf,
             "  api_key_configured: {}",

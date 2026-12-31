@@ -167,6 +167,43 @@ pub fn sse_function_call(
     ]
 }
 
+pub fn sse_chat_message(
+    response_id: &str,
+    text: &str,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+) -> Vec<String> {
+    vec![
+        sse_event(&json!({
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+        })),
+        sse_event(&json!({
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+        })),
+        sse_event(&json!({
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })),
+        sse_event(&json!({
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "prompt_tokens_details": { "cached_tokens": cached_tokens }
+            }
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ]
+}
+
 pub fn sse_message(
     response_id: &str,
     item_id: &str,

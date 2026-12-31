@@ -647,6 +647,47 @@ fn responses_endpoint_bili_rewrite_and_double_bili_guard() {
 }
 
 #[test]
+fn chat_completions_endpoint_normalizes_bili_and_rejects_protocol_mismatch() {
+    for upstream in [
+        "https://api.openai.com",
+        "https://api.openai.com/v1",
+        "https://api.openai.com/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions/",
+    ] {
+        assert_eq!(
+            resolve_chat_completions_endpoint(upstream, None).unwrap(),
+            "https://api.openai.com/v1/chat/completions",
+            "upstream {upstream}"
+        );
+        assert_eq!(
+            resolve_api_endpoint(upstream, None, rworker_wire::ApiProtocol::ChatCompletions)
+                .unwrap(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+    }
+    assert_eq!(
+        resolve_chat_completions_endpoint(
+            "https://api.openai.com/v1",
+            Some("http://127.0.0.1:8787/bili/")
+        )
+        .unwrap(),
+        "http://127.0.0.1:8787/bili/https://api.openai.com/v1/chat/completions"
+    );
+    let wrapped = "http://127.0.0.1:8787/bili/https://api.openai.com/v1/chat/completions";
+    assert_eq!(
+        resolve_chat_completions_endpoint(wrapped, Some("http://127.0.0.1:8787")).unwrap(),
+        wrapped
+    );
+    assert!(resolve_responses_endpoint("https://api.openai.com/v1/chat/completions", None).is_err());
+    assert!(resolve_chat_completions_endpoint("https://llmgw.byr.ink/v1/responses", None).is_err());
+    assert!("not-a-protocol".parse::<rworker_wire::ApiProtocol>().is_err());
+    assert_eq!(
+        "chat_completions".parse::<rworker_wire::ApiProtocol>().unwrap(),
+        rworker_wire::ApiProtocol::ChatCompletions
+    );
+}
+
+#[test]
 fn catalog_modes_thinking_and_frozen_tools_match_frozen_contract() {
     let models = default_responses_models();
     assert_eq!(models.len(), 7);

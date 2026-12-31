@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rworker_core::{timestamp_iso8601, ResponsesDriverFactory, RuntimeManager, RuntimeOverrides};
 use rworker_wire::{
-    IpcError, IpcOutbound, IpcPromptResult, IpcRequest, SessionEventPayload,
+    ApiProtocol, IpcError, IpcOutbound, IpcPromptResult, IpcRequest, SessionEventPayload,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 pub struct ServeOptions {
     pub upstream: Option<String>,
     pub bili: Option<String>,
+    pub api_protocol: Option<ApiProtocol>,
     pub model: Option<String>,
     pub transcripts_dir: PathBuf,
 }
@@ -89,6 +90,7 @@ pub async fn run_serve_stdio(opts: ServeOptions) -> Result<()> {
     let overrides = RuntimeOverrides {
         upstream_base_url: opts.upstream,
         bili_proxy_url: opts.bili,
+        api_protocol: opts.api_protocol,
         default_model: opts.model,
         ..RuntimeOverrides::default()
     };

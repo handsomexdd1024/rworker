@@ -8,8 +8,9 @@ pub mod validate;
 
 pub use config::{
     default_modes, default_responses_models, default_thinking_options, default_transcripts_dir,
-    is_loopback_url, resolve_responses_endpoint, DEFAULT_BILI_PROXY_URL, DEFAULT_MODE_ID,
-    DEFAULT_MODEL_ID, DEFAULT_THINKING_OPTION_ID, DEFAULT_UPSTREAM_BASE_URL,
+    is_loopback_url, resolve_api_endpoint, resolve_chat_completions_endpoint,
+    resolve_responses_endpoint, ApiProtocol, DEFAULT_BILI_PROXY_URL, DEFAULT_MODE_ID, DEFAULT_MODEL_ID,
+    DEFAULT_THINKING_OPTION_ID, DEFAULT_UPSTREAM_BASE_URL,
 };
 pub use error::{RworkerError, WireError};
 pub use ipc::*;

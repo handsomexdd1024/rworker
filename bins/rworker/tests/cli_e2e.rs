@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{sse_function_call, sse_message, MockResponsesServer, MockResponse};
+use common::{
+    sse_chat_message, sse_function_call, sse_message, MockResponse, MockResponsesServer,
+};
 use rworker_wire::{IpcOutbound, IpcPromptResult, IpcTimelineItem, SessionEventPayload};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -745,6 +747,60 @@ async fn exec_end_to_end_tool_call_and_metrics() {
 }
 
 #[tokio::test]
+async fn exec_chat_completions_cli_and_env_protocol() {
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+    let server = MockResponsesServer::start(Arc::new(|req, index| {
+        assert_eq!(req.path, "/v1/chat/completions");
+        let body = req.body_json();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body["messages"].is_array());
+        assert!(body.get("input").is_none());
+        assert!(body.get("instructions").is_none());
+        MockResponse::Sse(sse_chat_message(
+            &format!("chat_exec_{index}"),
+            "Chat exec answer",
+            100,
+            50,
+            10,
+        ))
+    }))
+    .await;
+
+    for use_env in [false, true] {
+        let mut command = Command::new(BIN);
+        command.args([
+            "exec",
+            "--cwd",
+            &cwd.path().display().to_string(),
+            "--upstream",
+            &server.url(),
+            "--bili",
+            "off",
+            "Say hello with Chat",
+        ]);
+        if use_env {
+            command.env("RWORKER_API_PROTOCOL", "chat_completions");
+        } else {
+            command.args(["--api-protocol", "chat-completions"]);
+            command.env("RWORKER_API_PROTOCOL", "responses");
+        }
+        let output = command
+            .env("RWORKER_API_KEY", "test-key-not-real")
+            .output()
+            .await
+            .expect("run rworker exec using Chat Completions");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("Chat exec answer"),
+            "Chat exec failed (use_env={use_env}): stdout={stdout}\nstderr={stderr}"
+        );
+    }
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn exec_json_mode_and_error_exit_code() {
     let cwd = tempfile::tempdir().expect("cwd tempdir");
     let server_ok = MockResponsesServer::start(Arc::new(|_, _| {
@@ -984,6 +1040,54 @@ async fn doctor_health_redaction_bili_off_and_transcripts_env() {
         serde_json::from_slice(&out_off.stdout).expect("doctor --bili off valid JSON");
     assert_eq!(parsed_off["ok"], true);
     assert_eq!(parsed_off["biliStats"]["status"], "disabled");
+}
+
+#[tokio::test]
+async fn doctor_chat_completions_cli_and_env_endpoint() {
+    let cli = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://api.openai.com/v1/chat/completions",
+            "--api-protocol",
+            "chat-completions",
+            "--bili",
+            "off",
+            "--json",
+        ])
+        .env("RWORKER_API_PROTOCOL", "responses")
+        .output()
+        .await
+        .expect("run Chat doctor CLI");
+    assert!(cli.status.success(), "stderr={}", String::from_utf8_lossy(&cli.stderr));
+    let parsed: Value = serde_json::from_slice(&cli.stdout).expect("Chat doctor JSON");
+    assert_eq!(parsed["apiProtocol"], "chat-completions");
+    assert_eq!(
+        parsed["resolvedEndpoint"],
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert!(parsed["resolvedResponsesEndpoint"].is_null());
+    assert_eq!(parsed["env"]["RWORKER_API_PROTOCOL"], "responses");
+
+    let env = Command::new(BIN)
+        .args([
+            "doctor",
+            "--upstream",
+            "https://api.openai.com/v1",
+            "--bili",
+            "off",
+            "--json",
+        ])
+        .env("RWORKER_API_PROTOCOL", "chat_completions")
+        .output()
+        .await
+        .expect("run Chat doctor via env");
+    assert!(env.status.success(), "stderr={}", String::from_utf8_lossy(&env.stderr));
+    let parsed: Value = serde_json::from_slice(&env.stdout).expect("Chat doctor env JSON");
+    assert_eq!(
+        parsed["resolvedEndpoint"],
+        "https://api.openai.com/v1/chat/completions"
+    );
 }
 
 #[tokio::test]
