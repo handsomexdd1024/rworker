@@ -12,10 +12,13 @@ pub mod throttle;
 pub mod transcript;
 
 pub use approval::{
-    build_permission_request, evaluate_approval, is_exempt_mcp_tool, is_preapproved_mcp_tool,
-    ApprovalGate, ApprovalOutcome, ApprovalResolution,
+    build_permission_request, build_plan_approval_request, build_question_request,
+    evaluate_approval, is_exempt_mcp_tool, is_preapproved_mcp_tool, ApprovalGate, ApprovalOutcome,
+    ApprovalResolution,
 };
-pub use batch::{execute_tool_batch, partition_contiguous_runs, BatchContext, EventEmitter};
+pub use batch::{
+    execute_tool_batch, partition_contiguous_runs, BatchContext, BatchOutcome, EventEmitter,
+};
 pub use circuit_breaker::CircuitBreaker;
 pub use config::{
     build_catalog, extract_default_extra_models, extract_provider_models_overlay,

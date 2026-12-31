@@ -1,6 +1,6 @@
 //! Built-in ACI tool implementations and registry dispatch.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
 use rworker_wire::{
-    IpcToolCallDetail, ToolCall, ToolCategory, ToolDefinition, ToolExecutionContext,
+    IpcTodoItem, IpcToolCallDetail, ToolCall, ToolCategory, ToolDefinition, ToolExecutionContext,
     ToolExecutionResult,
 };
 use serde_json::{json, Value};
@@ -32,7 +32,7 @@ const MAX_LCS_CELLS: usize = 2_000_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Registry holding the six built-in ACI tools and their read tracker.
+/// Registry holding the eight built-in ACI tools and their read tracker.
 #[derive(Debug, Clone)]
 pub struct BuiltInToolRegistry {
     pub tracker: Arc<FileReadTracker>,
@@ -52,8 +52,17 @@ impl BuiltInToolRegistry {
     }
 
     /// Names of the built-in tools in canonical order.
-    pub fn tool_names(&self) -> [&'static str; 6] {
-        ["read", "write", "edit", "grep", "glob", "bash"]
+    pub fn tool_names(&self) -> [&'static str; 8] {
+        [
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "glob",
+            "bash",
+            "ask_user",
+            "update_plan",
+        ]
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
@@ -64,13 +73,15 @@ impl BuiltInToolRegistry {
             grep_definition(),
             glob_definition(),
             bash_definition(),
+            ask_user_definition(),
+            update_plan_definition(),
         ]
     }
 
     pub fn category(&self, name: &str) -> Option<ToolCategory> {
         match name {
             "read" | "grep" | "glob" => Some(ToolCategory::ReadOnly),
-            "write" | "edit" | "bash" => Some(ToolCategory::Mutating),
+            "write" | "edit" | "bash" | "ask_user" | "update_plan" => Some(ToolCategory::Mutating),
             _ => None,
         }
     }
@@ -103,6 +114,8 @@ impl BuiltInToolRegistry {
             "grep" => self.execute_grep(&args, ctx, call).await,
             "glob" => self.execute_glob(&args, ctx, call).await,
             "bash" => self.execute_bash(&args, ctx, call).await,
+            "ask_user" => self.execute_ask_user_fallback(&args),
+            "update_plan" => self.execute_update_plan(&args),
             other => {
                 let message = format!("Unknown tool `{other}`");
                 ToolExecutionResult {
@@ -1245,6 +1258,515 @@ impl BuiltInToolRegistry {
             spill_path: None,
         }
     }
+
+    fn execute_ask_user_fallback(&self, args: &Value) -> ToolExecutionResult {
+        match AskUserRequest::parse(args) {
+            Ok(req) => {
+                let message = format!(
+                    "ask_user cannot prompt interactively in non-interactive mode (title: `{}`). Proceed with reasonable assumptions or ask in your final reply.",
+                    req.title
+                );
+                ToolExecutionResult {
+                    output: message.clone(),
+                    is_error: true,
+                    detail: IpcToolCallDetail::PlainText {
+                        label: Some("ask_user".to_string()),
+                        text: Some(message),
+                        icon: Some("brain".to_string()),
+                    },
+                    truncated: false,
+                    spill_path: None,
+                }
+            }
+            Err(message) => ToolExecutionResult {
+                output: message.clone(),
+                is_error: true,
+                detail: IpcToolCallDetail::PlainText {
+                    label: Some("ask_user".to_string()),
+                    text: Some(message),
+                    icon: Some("brain".to_string()),
+                },
+                truncated: false,
+                spill_path: None,
+            },
+        }
+    }
+
+    fn execute_update_plan(&self, args: &Value) -> ToolExecutionResult {
+        match UpdatePlanRequest::parse(args) {
+            Ok(req) => {
+                let markdown = req.render_markdown();
+                let summary = req.format_summary();
+                ToolExecutionResult {
+                    output: summary,
+                    is_error: false,
+                    detail: IpcToolCallDetail::Plan { text: markdown },
+                    truncated: false,
+                    spill_path: None,
+                }
+            }
+            Err(message) => ToolExecutionResult {
+                output: message.clone(),
+                is_error: true,
+                detail: IpcToolCallDetail::Plan { text: message },
+                truncated: false,
+                spill_path: None,
+            },
+        }
+    }
+}
+
+/// Option inside an [`AskUserQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskUserOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Normalized question matching Paseo's native `kind: "question"` card format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskUserQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<AskUserOption>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub allow_empty: bool,
+}
+
+/// Validated `ask_user` tool request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskUserRequest {
+    pub title: String,
+    pub description: Option<String>,
+    pub questions: Vec<AskUserQuestion>,
+}
+
+const MAX_QUESTION_HEADER_CHARS: usize = 48;
+const MAX_QUESTION_TITLE_CHARS: usize = 120;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
+fn sanitize_multi_option_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ',' {
+            out.push(',');
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+impl AskUserRequest {
+    pub fn parse(args: &Value) -> Result<Self, String> {
+        let raw_questions = args
+            .get("questions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing required argument `questions` (non-empty array)".to_string())?;
+        if raw_questions.is_empty() {
+            return Err("argument `questions` must contain at least 1 question".to_string());
+        }
+        if raw_questions.len() > 6 {
+            return Err("argument `questions` must contain at most 6 questions".to_string());
+        }
+
+        let explicit_title = opt_str(args, "title")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let description = opt_str(args, "description")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut used_headers: BTreeSet<String> = BTreeSet::new();
+        let mut questions = Vec::with_capacity(raw_questions.len());
+
+        for (idx, item) in raw_questions.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| format!("questions[{idx}] must be an object"))?;
+            let q_text = obj
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("questions[{idx}].question must be a non-empty string"))?
+                .to_string();
+
+            let raw_header = obj
+                .get("header")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, MAX_QUESTION_HEADER_CHARS))
+                .unwrap_or_else(|| format!("Q{}", idx + 1));
+
+            let mut header = raw_header.clone();
+            let mut suffix = 2usize;
+            while !used_headers.insert(header.clone()) {
+                let tag = format!(" ({suffix})");
+                let base = truncate_chars(
+                    &raw_header,
+                    MAX_QUESTION_HEADER_CHARS.saturating_sub(tag.len()),
+                );
+                header = format!("{base}{tag}");
+                suffix += 1;
+            }
+
+            let multi_select = match obj.get("multi_select").or_else(|| obj.get("multiSelect")) {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(format!("questions[{idx}].multi_select must be a boolean")),
+            };
+            let allow_other = match obj.get("allow_other").or_else(|| obj.get("allowOther")) {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(format!("questions[{idx}].allow_other must be a boolean")),
+            };
+            let allow_empty = match obj.get("allow_empty").or_else(|| obj.get("allowEmpty")) {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(format!("questions[{idx}].allow_empty must be a boolean")),
+            };
+
+            let mut options = Vec::new();
+            if let Some(raw_opts) = obj.get("options") {
+                if !raw_opts.is_null() {
+                    let arr = raw_opts
+                        .as_array()
+                        .ok_or_else(|| format!("questions[{idx}].options must be an array"))?;
+                    let mut used_labels: BTreeSet<String> = BTreeSet::new();
+                    for (oidx, raw_opt) in arr.iter().enumerate() {
+                        let (raw_label, opt_desc) = match raw_opt {
+                            Value::String(s) => (s.trim().to_string(), None),
+                            Value::Object(map) => {
+                                let label = map
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "questions[{idx}].options[{oidx}].label must be a non-empty string"
+                                        )
+                                    })?
+                                    .to_string();
+                                let desc = map
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                (label, desc)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "questions[{idx}].options[{oidx}] must be an object or string"
+                                ));
+                            }
+                        };
+                        if raw_label.is_empty() {
+                            return Err(format!(
+                                "questions[{idx}].options[{oidx}].label must not be empty"
+                            ));
+                        }
+                        let base_label = if multi_select {
+                            sanitize_multi_option_label(&raw_label)
+                        } else {
+                            raw_label
+                        };
+                        let mut label = base_label.clone();
+                        let mut dup = 2usize;
+                        while !used_labels.insert(label.clone()) {
+                            label = format!("{base_label} ({dup})");
+                            dup += 1;
+                        }
+                        options.push(AskUserOption {
+                            label,
+                            description: opt_desc,
+                        });
+                    }
+                }
+            }
+
+            questions.push(AskUserQuestion {
+                id: format!("q{}", idx + 1),
+                header,
+                question: q_text,
+                options,
+                multi_select,
+                allow_other,
+                allow_empty,
+            });
+        }
+
+        let title = if let Some(t) = explicit_title {
+            truncate_chars(&t, MAX_QUESTION_TITLE_CHARS)
+        } else if questions.len() == 1 {
+            let first_line = questions[0]
+                .question
+                .lines()
+                .next()
+                .unwrap_or(&questions[0].question)
+                .trim();
+            truncate_chars(first_line, MAX_QUESTION_TITLE_CHARS)
+        } else if let Some(desc) = &description {
+            truncate_chars(desc, MAX_QUESTION_TITLE_CHARS)
+        } else {
+            format!("Questions ({})", questions.len())
+        };
+
+        Ok(Self {
+            title,
+            description,
+            questions,
+        })
+    }
+
+    /// Converts into Paseo's native `ProviderPermissionRequest.input` payload
+    /// for `kind: "question"`.
+    pub fn to_paseo_input(&self) -> BTreeMap<String, Value> {
+        let json_questions: Vec<Value> = self
+            .questions
+            .iter()
+            .map(|q| {
+                let opts: Vec<Value> = q
+                    .options
+                    .iter()
+                    .map(|opt| {
+                        let mut m = serde_json::Map::new();
+                        m.insert("label".to_string(), Value::String(opt.label.clone()));
+                        if let Some(desc) = &opt.description {
+                            m.insert("description".to_string(), Value::String(desc.clone()));
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                json!({
+                    "id": q.id,
+                    "header": q.header,
+                    "question": q.question,
+                    "options": opts,
+                    "multiSelect": q.multi_select,
+                    "allowOther": q.allow_other,
+                    "allowEmpty": q.allow_empty,
+                })
+            })
+            .collect();
+        let mut input = BTreeMap::new();
+        input.insert("questions".to_string(), Value::Array(json_questions));
+        input
+    }
+
+    /// Formats the user's permission response into concise model-readable text.
+    pub fn format_answers(
+        &self,
+        updated_input: Option<&Value>,
+        selected_action_id: Option<&str>,
+        message: Option<&str>,
+    ) -> String {
+        let answers_obj = updated_input
+            .and_then(|v| v.get("answers").and_then(Value::as_object))
+            .or_else(|| updated_input.and_then(Value::as_object));
+
+        if let Some(answers) = answers_obj {
+            let mut lines = Vec::new();
+            let mut matched_any = false;
+            for q in &self.questions {
+                let val = answers
+                    .get(&q.header)
+                    .or_else(|| answers.get(&q.question))
+                    .or_else(|| answers.get(&q.id));
+                if let Some(v) = val {
+                    matched_any = true;
+                    let rendered = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    lines.push(format!("- {}: {}", q.header, rendered));
+                }
+            }
+            if matched_any {
+                return format!("User answered:\n{}", lines.join("\n"));
+            }
+            if !answers.is_empty() {
+                for (k, v) in answers {
+                    if k == "questions" {
+                        continue;
+                    }
+                    let rendered = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    lines.push(format!("- {k}: {rendered}"));
+                }
+                if !lines.is_empty() {
+                    return format!("User answered:\n{}", lines.join("\n"));
+                }
+            }
+        }
+        if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("User answered: {msg}");
+        }
+        if let Some(action) = selected_action_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("User selected: {action}");
+        }
+        "User submitted without providing specific answer values.".to_string()
+    }
+}
+
+/// Single step in an [`UpdatePlanRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStep {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub completed: bool,
+    pub active_form: Option<String>,
+}
+
+/// Validated `update_plan` tool request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePlanRequest {
+    pub steps: Vec<PlanStep>,
+    pub summary: Option<String>,
+    pub request_approval: bool,
+}
+
+impl UpdatePlanRequest {
+    pub fn parse(args: &Value) -> Result<Self, String> {
+        let raw_steps = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing required argument `steps` (non-empty array)".to_string())?;
+        if raw_steps.is_empty() {
+            return Err("argument `steps` must contain at least 1 step".to_string());
+        }
+        if raw_steps.len() > 20 {
+            return Err("argument `steps` must contain at most 20 steps".to_string());
+        }
+
+        let summary = opt_str(args, "summary")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let request_approval = opt_bool(args, "request_approval", false)?;
+
+        let mut steps = Vec::with_capacity(raw_steps.len());
+        for (idx, raw) in raw_steps.iter().enumerate() {
+            let obj = raw
+                .as_object()
+                .ok_or_else(|| format!("steps[{idx}] must be an object"))?;
+            let title = obj
+                .get("title")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("steps[{idx}].title must be a non-empty string"))?
+                .to_string();
+            let raw_status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or_else(|| format!("steps[{idx}].status must be a string"))?;
+            let (status, completed) = match raw_status.as_str() {
+                "pending" => ("pending".to_string(), false),
+                "in_progress" => ("in_progress".to_string(), false),
+                "completed" | "done" => ("completed".to_string(), true),
+                other => {
+                    return Err(format!(
+                        "steps[{idx}].status `{other}` must be one of: pending, in_progress, completed"
+                    ));
+                }
+            };
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("step-{}", idx + 1));
+            let active_form = obj
+                .get("active_form")
+                .or_else(|| obj.get("activeForm"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            steps.push(PlanStep {
+                id,
+                title,
+                status,
+                completed,
+                active_form,
+            });
+        }
+
+        Ok(Self {
+            steps,
+            summary,
+            request_approval,
+        })
+    }
+
+    pub fn to_ipc_todo_items(&self) -> Vec<IpcTodoItem> {
+        self.steps
+            .iter()
+            .map(|step| IpcTodoItem {
+                text: step.title.clone(),
+                completed: step.completed,
+                id: Some(step.id.clone()),
+                status: Some(step.status.clone()),
+                active_form: step.active_form.clone(),
+            })
+            .collect()
+    }
+
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        if let Some(summary) = &self.summary {
+            out.push_str(summary);
+            out.push_str("\n\n");
+        }
+        for step in &self.steps {
+            let box_mark = match step.status.as_str() {
+                "completed" => "[x]",
+                "in_progress" => "[-]",
+                _ => "[ ]",
+            };
+            out.push_str(&format!("- {box_mark} {}\n", step.title));
+        }
+        out.trim_end().to_string()
+    }
+
+    pub fn format_summary(&self) -> String {
+        let completed = self.steps.iter().filter(|s| s.completed).count();
+        let in_progress = self
+            .steps
+            .iter()
+            .filter(|s| s.status == "in_progress")
+            .count();
+        let pending = self.steps.len().saturating_sub(completed + in_progress);
+        format!(
+            "Updated plan ({} steps: {} completed, {} in_progress, {} pending).",
+            self.steps.len(),
+            completed,
+            in_progress,
+            pending
+        )
+    }
 }
 
 fn require_str(args: &Value, key: &str) -> Result<String, String> {
@@ -2231,6 +2753,93 @@ fn bash_definition() -> ToolDefinition {
                 "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000, "default": 120000, "description": "Timeout in milliseconds (1..=600000)." }
             },
             "required": ["command"],
+            "additionalProperties": false
+        }),
+        category: ToolCategory::Mutating,
+        mcp: None,
+    }
+}
+
+fn ask_user_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "ask_user".to_string(),
+        description: "Pause the turn and present structured single-select, multi-select, or free-text questions to the user in the host UI. Use when requirements, trade-offs, or target scope need explicit user confirmation.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Optional short card title (max 120 chars)." },
+                "description": { "type": "string", "description": "Optional brief context displayed above the questions." },
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "description": "One or more concise questions for the user.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "description": "Question text shown to the user." },
+                            "header": { "type": "string", "description": "Short unique label/key (max 48 chars); defaults to Q1, Q2, ..." },
+                            "options": {
+                                "type": "array",
+                                "description": "Selectable choices; omit or leave empty for free-text input.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string", "description": "Option label." },
+                                        "description": { "type": "string", "description": "Optional explanation of this choice." }
+                                    },
+                                    "required": ["label"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "multi_select": { "type": "boolean", "default": false, "description": "Allow selecting multiple options." },
+                            "allow_other": { "type": "boolean", "default": true, "description": "Allow a custom free-text 'Other' answer." }
+                        },
+                        "required": ["question"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["questions"],
+            "additionalProperties": false
+        }),
+        category: ToolCategory::Mutating,
+        mcp: None,
+    }
+}
+
+fn update_plan_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "update_plan".to_string(),
+        description: "Publish or update the live task checklist shown to the user. Always pass the full ordered list of steps. Set request_approval=true to present a plan approval card; when approved in plan mode, switches the session out of plan mode so implementation can begin.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Full ordered list of plan steps (replaces previous checklist).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Optional stable step identifier." },
+                            "title": { "type": "string", "description": "Short imperative step title." },
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"],
+                                "description": "Current status of this step."
+                            },
+                            "active_form": { "type": "string", "description": "Optional present-participle label while in_progress." }
+                        },
+                        "required": ["title", "status"],
+                        "additionalProperties": false
+                    }
+                },
+                "summary": { "type": "string", "description": "Optional markdown summary included in the plan view and approval card." },
+                "request_approval": { "type": "boolean", "default": false, "description": "Pause and ask the user to approve the plan and exit plan mode." }
+            },
+            "required": ["steps"],
             "additionalProperties": false
         }),
         category: ToolCategory::Mutating,

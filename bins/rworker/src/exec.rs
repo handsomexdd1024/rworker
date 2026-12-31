@@ -368,6 +368,10 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
                                 IpcTimelineItem::Notification { level, message, .. } => {
                                     eprintln!("[{level}] {message}");
                                 }
+                                IpcTimelineItem::Todo { items, .. } => {
+                                    let done = items.iter().filter(|i| i.completed).count();
+                                    eprintln!("[plan] {done}/{} steps completed", items.len());
+                                }
                                 IpcTimelineItem::UserMessage { .. }
                                 | IpcTimelineItem::Reasoning { .. } => {}
                             }

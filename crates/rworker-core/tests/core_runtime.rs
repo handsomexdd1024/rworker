@@ -1848,3 +1848,250 @@ async fn active_turn_veto_cancel_and_path_traversal_rejection() {
 
     hub.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// 9. ask_user (kind: "question") + update_plan (todo + plan-mode transition)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ask_user_and_update_plan_with_plan_mode_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("ws");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let ask_args = json!({
+        "title": "Clarify target",
+        "questions": [{
+            "header": "Target",
+            "question": "Which file should be created?",
+            "options": [
+                { "label": "hello.txt", "description": "Greeting file" },
+                { "label": "notes.txt" }
+            ]
+        }]
+    })
+    .to_string();
+
+    let plan_update_args = json!({
+        "steps": [
+            { "title": "Clarify target", "status": "completed" },
+            { "title": "Draft plan", "status": "in_progress", "active_form": "Drafting plan" }
+        ]
+    })
+    .to_string();
+
+    let plan_approve_args = json!({
+        "summary": "Create hello.txt after approval.",
+        "request_approval": true,
+        "steps": [
+            { "title": "Clarify target", "status": "completed" },
+            { "title": "Create hello.txt", "status": "pending" }
+        ]
+    })
+    .to_string();
+
+    let write_args = json!({
+        "file_path": "hello.txt",
+        "content": "approved implementation\n"
+    })
+    .to_string();
+
+    let factory = Arc::new(MockDriverFactory::new());
+    // Step 1: ask_user in plan mode
+    factory.push_events(call_events(
+        fn_call_item("fc_ask", "call_ask", "ask_user", &ask_args),
+        default_usage(500, 0, 20),
+    ));
+    // Step 2: update_plan (checklist only) + update_plan (request_approval=true) in plan mode
+    factory.push_events(vec![
+        LlmStreamEvent::ItemDone(fn_call_item(
+            "fc_plan1",
+            "call_plan1",
+            "update_plan",
+            &plan_update_args,
+        )),
+        LlmStreamEvent::ItemDone(fn_call_item(
+            "fc_plan2",
+            "call_plan2",
+            "update_plan",
+            &plan_approve_args,
+        )),
+        LlmStreamEvent::Completed {
+            response_id: "r2".to_string(),
+            usage: default_usage(600, 400, 20),
+        },
+    ]);
+    // Step 3: now in auto mode -> write executes without approval prompt
+    factory.push_events(call_events(
+        fn_call_item("fc_write", "call_write", "write", &write_args),
+        default_usage(700, 500, 20),
+    ));
+    // Step 4: final answer
+    factory.push_events(msg_events("m_final", "All done.", default_usage(800, 600, 10)));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let hub = RuntimeHub::with_options(
+        dir.path().join("transcripts"),
+        tx,
+        RuntimeOverrides::default(),
+        factory.clone(),
+    )
+    .unwrap();
+    init_hub(&hub, &mut rx).await;
+
+    let mut cfg = base_session_config(&cwd);
+    cfg.mode = Some("plan".to_string());
+    hub.handle_request(IpcRequest::SessionOpen {
+        request_id: "open-plan".to_string(),
+        session_id: "sess-plan".to_string(),
+        config: cfg,
+        persistence: None,
+        history: HistoryReplayMode::Skip,
+    })
+    .await;
+    let _ = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::SessionReady { .. },
+                ..
+            }
+        )
+    })
+    .await;
+
+    hub.handle_request(IpcRequest::SessionPrompt {
+        session_id: "sess-plan".to_string(),
+        client_message_id: "plan-1".to_string(),
+        input: IpcPromptInput::Message {
+            content: vec![IpcContentBlock::Text {
+                text: "Plan and create a file".to_string(),
+            }],
+        },
+        clear_pending_permissions: false,
+    })
+    .await;
+
+    // 1. Expect native question card (`kind: "question"`)
+    let ask_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::ApprovalRequest { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    let ask_req = ask_events
+        .iter()
+        .find_map(|ev| match ev {
+            IpcOutbound::Event {
+                payload: SessionEventPayload::ApprovalRequest { request },
+                ..
+            } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("question approval request");
+    assert_eq!(ask_req.kind, "question");
+    assert_eq!(ask_req.name, "ask_user");
+    let questions = ask_req.input.as_ref().unwrap()["questions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(questions[0]["header"], "Target");
+
+    hub.handle_request(IpcRequest::ApprovalResolve {
+        session_id: "sess-plan".to_string(),
+        permission_id: ask_req.id,
+        decision: ApprovalDecision::Allow,
+        selected_action_id: None,
+        updated_input: Some(json!({ "answers": { "Target": "hello.txt" } })),
+        message: None,
+        interrupt: false,
+    })
+    .await;
+
+    // 2. Expect Todo timeline item(s) and native plan approval (`kind: "plan"`)
+    let plan_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::ApprovalRequest { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(plan_events.iter().any(|ev| matches!(
+        ev,
+        IpcOutbound::Event {
+            payload: SessionEventPayload::TimelineItem {
+                item: IpcTimelineItem::Todo { id, items, .. }
+            },
+            ..
+        } if id == "rworker-plan" && items.len() == 2
+    )));
+    let plan_req = plan_events
+        .iter()
+        .find_map(|ev| match ev {
+            IpcOutbound::Event {
+                payload: SessionEventPayload::ApprovalRequest { request },
+                ..
+            } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("plan approval request");
+    assert_eq!(plan_req.kind, "plan");
+    assert_eq!(plan_req.name, "update_plan");
+    assert!(plan_req
+        .actions
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|a| a.id == "implement_auto" && a.intent.as_deref() == Some("implement")));
+
+    // Approve with `implement_auto` -> switches session from `plan` to `auto`!
+    hub.handle_request(IpcRequest::ApprovalResolve {
+        session_id: "sess-plan".to_string(),
+        permission_id: plan_req.id,
+        decision: ApprovalDecision::Allow,
+        selected_action_id: Some("implement_auto".to_string()),
+        updated_input: None,
+        message: Some("Go ahead".to_string()),
+        interrupt: false,
+    })
+    .await;
+
+    // 3. Turn finishes cleanly, emits SessionConfig(mode="auto"), and writes hello.txt!
+    let finish_events = recv_until(&mut rx, |ev| {
+        matches!(
+            ev,
+            IpcOutbound::Event {
+                payload: SessionEventPayload::TurnState { state, .. },
+                ..
+            } if state == "completed"
+        )
+    })
+    .await;
+    assert!(finish_events.iter().any(|ev| matches!(
+        ev,
+        IpcOutbound::Event {
+            payload: SessionEventPayload::SessionConfig { config },
+            ..
+        } if config.mode.as_deref() == Some("auto")
+    )));
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("hello.txt")).unwrap(),
+        "approved implementation\n"
+    );
+
+    // Verify LLM received formatted user answer in step 2 history.
+    let reqs = factory.requests();
+    assert!(reqs[1].history.iter().any(|e| matches!(
+        e,
+        TurnEntry::ToolBatchResult { results, .. }
+            if results.iter().any(|r| r.content.contains("- Target: hello.txt"))
+    )));
+
+    hub.shutdown().await;
+}

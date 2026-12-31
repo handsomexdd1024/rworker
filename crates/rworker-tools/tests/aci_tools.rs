@@ -33,11 +33,23 @@ fn create_ignored_tree(cwd: &Path) {
 }
 
 #[tokio::test]
-async fn registry_exposes_six_tools_and_categories() {
+async fn registry_exposes_eight_tools_and_categories() {
     let registry = BuiltInToolRegistry::new();
     let definitions = registry.definitions();
     let names: Vec<&str> = definitions.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["read", "write", "edit", "grep", "glob", "bash"]);
+    assert_eq!(
+        names,
+        [
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "glob",
+            "bash",
+            "ask_user",
+            "update_plan"
+        ]
+    );
 
     assert_eq!(registry.category("read"), Some(ToolCategory::ReadOnly));
     assert_eq!(registry.category("grep"), Some(ToolCategory::ReadOnly));
@@ -45,6 +57,11 @@ async fn registry_exposes_six_tools_and_categories() {
     assert_eq!(registry.category("write"), Some(ToolCategory::Mutating));
     assert_eq!(registry.category("edit"), Some(ToolCategory::Mutating));
     assert_eq!(registry.category("bash"), Some(ToolCategory::Mutating));
+    assert_eq!(registry.category("ask_user"), Some(ToolCategory::Mutating));
+    assert_eq!(
+        registry.category("update_plan"),
+        Some(ToolCategory::Mutating)
+    );
     assert_eq!(registry.category("unknown"), None);
 
     for definition in &definitions {
@@ -1306,4 +1323,68 @@ async fn grep_and_glob_support_binary_skip_include_alias_fixed_files_only_contex
         .await;
     assert_error(&zero_timeout, "bash zero timeout");
     assert!(zero_timeout.output.contains("at least 1"));
+}
+
+#[tokio::test]
+async fn ask_user_and_update_plan_parse_and_format_for_paseo() {
+    let req = rworker_tools::AskUserRequest::parse(&json!({
+        "questions": [
+            {
+                "header": "Visibility",
+                "question": "Public or private repo?",
+                "options": [
+                    { "label": "Public", "description": "Visible to everyone" },
+                    { "label": "Private" }
+                ]
+            },
+            {
+                "header": "Features",
+                "question": "Select features",
+                "multi_select": true,
+                "options": [
+                    { "label": "A, B" },
+                    { "label": "C" }
+                ]
+            }
+        ]
+    }))
+    .expect("parse ask_user");
+    assert_eq!(req.title, "Questions (2)");
+    assert_eq!(req.questions[1].options[0].label, "A,B");
+    let paseo_input = req.to_paseo_input();
+    let qs = paseo_input["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[0]["header"], "Visibility");
+    assert_eq!(qs[0]["multiSelect"], false);
+    assert_eq!(qs[1]["multiSelect"], true);
+
+    let formatted = req.format_answers(
+        Some(&json!({ "answers": { "Visibility": "Public", "Features": "A,B, C" } })),
+        None,
+        None,
+    );
+    assert!(formatted.contains("- Visibility: Public"));
+    assert!(formatted.contains("- Features: A,B, C"));
+
+    let plan = rworker_tools::UpdatePlanRequest::parse(&json!({
+        "summary": "Rollout plan",
+        "request_approval": true,
+        "steps": [
+            { "title": "Inspect protocol", "status": "done" },
+            { "title": "Wire ask_user", "status": "in_progress", "active_form": "Wiring ask_user" },
+            { "title": "Run tests", "status": "pending" }
+        ]
+    }))
+    .expect("parse update_plan");
+    assert!(plan.request_approval);
+    let todos = plan.to_ipc_todo_items();
+    assert_eq!(todos.len(), 3);
+    assert!(todos[0].completed);
+    assert_eq!(todos[0].status.as_deref(), Some("completed"));
+    assert_eq!(todos[1].active_form.as_deref(), Some("Wiring ask_user"));
+    let md = plan.render_markdown();
+    assert!(md.contains("Rollout plan"));
+    assert!(md.contains("- [x] Inspect protocol"));
+    assert!(md.contains("- [-] Wire ask_user"));
+    assert!(md.contains("- [ ] Run tests"));
 }

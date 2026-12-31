@@ -715,6 +715,19 @@ pub enum SessionEventPayload {
     TimelineItem { item: IpcTimelineItem },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcTodoItem {
+    pub text: String,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+}
+
 /// Timeline item pushed to Paseo.
 ///
 /// EXEMPTION: `ToolCall.error` intentionally omits `skip_serializing_if` so non-failed
@@ -761,6 +774,12 @@ pub enum IpcTimelineItem {
         status: IpcToolCallStatus,
         #[serde(default)]
         error: Option<Value>,
+    },
+    Todo {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revert_token: Option<Value>,
+        items: Vec<IpcTodoItem>,
     },
     Error {
         id: String,

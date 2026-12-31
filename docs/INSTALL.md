@@ -31,15 +31,32 @@ Because Paseo's provider `catalog` request only passes `{ type: "catalog", cwd? 
 ```json
 {
   "shownModels": [
-    "byr/deepseek-v4.1-flash-coder"
+    "openai/gpt-5",
+    "anthropic/claude-sonnet-4-5",
+    "deepseek/deepseek-chat"
   ],
   "options": {
+    "upstreamBaseUrl": "https://api.example.com",
+    "apiProtocol": "responses",
     "models": [
       {
-        "id": "byr/deepseek-v4.1-flash-coder",
-        "label": "DeepSeek v4.1 Flash Coder",
-        "contextWindowMaxTokens": 128000,
+        "id": "openai/gpt-5",
+        "label": "GPT-5",
+        "contextWindowMaxTokens": 256000,
+        "apiProtocol": "responses",
         "isDefault": true
+      },
+      {
+        "id": "anthropic/claude-sonnet-4-5",
+        "label": "Claude Sonnet 4.5",
+        "contextWindowMaxTokens": 200000,
+        "apiProtocol": "anthropic-messages"
+      },
+      {
+        "id": "deepseek/deepseek-chat",
+        "label": "DeepSeek Chat",
+        "contextWindowMaxTokens": 128000,
+        "apiProtocol": "chat-completions"
       }
     ]
   }
@@ -66,16 +83,12 @@ Keep `biliProxyUrl` on `http://127.0.0.1:8787` (never `:8788` / `:8789`). `apiPr
       "rworker": {
         "enabled": true,
         "shownModels": [
-          "byr/deepseek-v4.1-flash-coder",
-          "byr/deepseek-v4.1-flash-fast-coder",
-          "byr/deepseek-v4.1-flash-research",
-          "byr/deepseek-v4.1-flash-fast-builder",
-          "byr/deepseek-v4.1-flash-fast-integrator",
-          "byr/kimi-k3.1-pro",
-          "byr/qwen3.8-flash"
+          "openai/gpt-5",
+          "anthropic/claude-sonnet-4-5",
+          "deepseek/deepseek-chat"
         ],
         "options": {
-          "upstreamBaseUrl": "https://llmgw.byr.ink",
+          "upstreamBaseUrl": "https://api.example.com",
           "biliProxyUrl": "http://127.0.0.1:8787",
           "apiProtocol": "responses",
           "apiKey": "<YOUR_UPSTREAM_API_KEY>"
@@ -91,8 +104,8 @@ To add or override custom models via `options.models`, each entry **must** be a 
 ```json
 "models": [
   {
-    "id": "byr/custom-model",
-    "label": "Custom Model",
+    "id": "custom/my-model",
+    "label": "My Custom Model",
     "contextWindowMaxTokens": 128000
   }
 ]
@@ -150,12 +163,12 @@ To select Anthropic Messages, set `"apiProtocol": "anthropic-messages"` (or `ant
 
 ```json
 "options": {
-  "upstreamBaseUrl": "https://llmgw.byr.ink",
+  "upstreamBaseUrl": "https://api.example.com",
   "biliProxyUrl": "http://127.0.0.1:8787",
   "apiProtocol": "anthropic-messages",
   "maxTokens": 16384,
   "models": [
-    { "id": "anthropic/claude-sonnet-4", "label": "Anthropic Claude Sonnet 4" }
+    { "id": "anthropic/claude-sonnet-4-5", "label": "Anthropic Claude Sonnet 4.5" }
   ],
   "apiKey": "<YOUR_UPSTREAM_API_KEY>"
 }
@@ -171,7 +184,7 @@ Anthropic-specific details:
 
 ### Credentials and Environment Variables
 
-Upstream URL resolves `CLI --upstream -> options.upstreamBaseUrl -> env RWORKER_UPSTREAM_URL -> [final protocol anthropic-messages: session env ANTHROPIC_BASE_URL -> process ANTHROPIC_BASE_URL] -> env OPENAI_BASE_URL -> https://llmgw.byr.ink`. API key resolves `options.apiKey -> env RWORKER_API_KEY -> [final protocol anthropic-messages: session env ANTHROPIC_API_KEY -> process ANTHROPIC_API_KEY] -> env OPENAI_API_KEY`. The Anthropic variables are consulted **only** when the final resolved protocol (including model-level `apiProtocol`) is `anthropic-messages`; OpenAI protocols keep the original fallback order unchanged. Secrets are never logged, echoed, or persisted. Alternatively export `RWORKER_API_KEY`/`OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` for Anthropic) and `RWORKER_UPSTREAM_URL` (or `ANTHROPIC_BASE_URL`), set `BILLION_CONTEXT_ATTACH=http://127.0.0.1:8787`, and omit `apiKey` from `options`.
+Upstream URL resolves `CLI --upstream -> options.upstreamBaseUrl -> env RWORKER_UPSTREAM_URL -> [final protocol anthropic-messages: session env ANTHROPIC_BASE_URL -> process ANTHROPIC_BASE_URL] -> env OPENAI_BASE_URL -> fallback`. API key resolves `options.apiKey -> env RWORKER_API_KEY -> [final protocol anthropic-messages: session env ANTHROPIC_API_KEY -> process ANTHROPIC_API_KEY] -> env OPENAI_API_KEY`. The Anthropic variables are consulted **only** when the final resolved protocol (including model-level `apiProtocol`) is `anthropic-messages`; OpenAI protocols keep the original fallback order unchanged. Secrets are never logged, echoed, or persisted. Alternatively export `RWORKER_API_KEY`/`OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` for Anthropic) and `RWORKER_UPSTREAM_URL` (or `ANTHROPIC_BASE_URL`), set `BILLION_CONTEXT_ATTACH=http://127.0.0.1:8787`, and omit `apiKey` from `options`.
 
 Restart Paseo manually only when you are ready for it to reload the plugin and configuration.
 
@@ -190,8 +203,8 @@ rworker doctor
 export RWORKER_API_KEY="<YOUR_UPSTREAM_API_KEY>"
 rworker exec \
   --cwd "$(pwd)" \
-  --model byr/deepseek-v4.1-flash-coder \
-  --upstream https://llmgw.byr.ink \
+  --model openai/gpt-5 \
+  --upstream https://api.example.com \
   --bili http://127.0.0.1:8787 \
   --mode plan \
   "Reply with OK and do not modify any files."
@@ -204,8 +217,8 @@ export ANTHROPIC_API_KEY="<YOUR_UPSTREAM_API_KEY>"
 rworker exec \
   --cwd "$(pwd)" \
   --api-protocol anthropic-messages \
-  --model anthropic/claude-sonnet-4 \
-  --upstream https://llmgw.byr.ink \
+  --model anthropic/claude-sonnet-4-5 \
+  --upstream https://api.example.com \
   --bili http://127.0.0.1:8787 \
   --mode plan \
   "Reply with OK and do not modify any files."

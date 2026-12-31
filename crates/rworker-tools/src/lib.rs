@@ -16,7 +16,10 @@ pub use shell::{
     run_shell_command, ShellResult, DEFAULT_BASH_TIMEOUT_MS, KILL_GRACE, MAX_BASH_TIMEOUT_MS,
 };
 pub use spill::{count_lines, spill_notice, truncate_and_spill, TruncatedOutput};
-pub use tools::{fingerprint_for_path, normalize_path, resolve_path, BuiltInToolRegistry};
+pub use tools::{
+    fingerprint_for_path, normalize_path, resolve_path, AskUserOption, AskUserQuestion,
+    AskUserRequest, BuiltInToolRegistry, PlanStep, UpdatePlanRequest,
+};
 pub use tracker::{
     fingerprint_bytes, fingerprint_from_path, DirtyWriteError, FileFingerprint, FileReadTracker,
     ReadTracker,

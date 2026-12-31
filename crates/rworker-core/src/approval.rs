@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use rworker_tools::AskUserRequest;
 use rworker_wire::{
     ApprovalDecision, IpcPermissionAction, IpcPermissionRequest, IpcToolCallDetail, IpcToolPolicy,
     McpToolIdentity, ToolCategory,
@@ -21,6 +22,7 @@ pub enum ApprovalOutcome {
 #[derive(Debug, Clone)]
 pub struct ApprovalResolution {
     pub decision: ApprovalDecision,
+    pub selected_action_id: Option<String>,
     pub updated_input: Option<Value>,
     pub message: Option<String>,
     pub interrupt: bool,
@@ -122,6 +124,73 @@ pub fn build_permission_request(
     }
 }
 
+/// Builds a Paseo-native `kind: "question"` permission request for `ask_user`.
+pub fn build_question_request(
+    permission_id: String,
+    req: &AskUserRequest,
+) -> IpcPermissionRequest {
+    IpcPermissionRequest {
+        id: permission_id,
+        name: "ask_user".to_string(),
+        mcp: None,
+        kind: "question".to_string(),
+        title: Some(req.title.clone()),
+        description: req.description.clone(),
+        input: Some(req.to_paseo_input()),
+        detail: None,
+        suggestions: None,
+        actions: None,
+        metadata: None,
+    }
+}
+
+/// Builds a Paseo-native `kind: "plan"` approval request for `update_plan(request_approval=true)`.
+pub fn build_plan_approval_request(
+    permission_id: String,
+    plan_markdown: String,
+) -> IpcPermissionRequest {
+    IpcPermissionRequest {
+        id: permission_id,
+        name: "update_plan".to_string(),
+        mcp: None,
+        kind: "plan".to_string(),
+        title: Some("Approve plan and start implementation?".to_string()),
+        description: Some(
+            "Review the proposed steps and choose whether to proceed with implementation."
+                .to_string(),
+        ),
+        input: None,
+        detail: Some(IpcToolCallDetail::Plan {
+            text: plan_markdown,
+        }),
+        suggestions: None,
+        actions: Some(vec![
+            IpcPermissionAction {
+                id: "implement_ask".to_string(),
+                label: "Implement (Ask)".to_string(),
+                behavior: ApprovalDecision::Allow,
+                variant: Some("primary".to_string()),
+                intent: Some("implement".to_string()),
+            },
+            IpcPermissionAction {
+                id: "implement_auto".to_string(),
+                label: "Implement (Auto)".to_string(),
+                behavior: ApprovalDecision::Allow,
+                variant: Some("secondary".to_string()),
+                intent: Some("implement".to_string()),
+            },
+            IpcPermissionAction {
+                id: "revise".to_string(),
+                label: "Keep planning".to_string(),
+                behavior: ApprovalDecision::Deny,
+                variant: Some("danger".to_string()),
+                intent: Some("dismiss".to_string()),
+            },
+        ]),
+        metadata: None,
+    }
+}
+
 /// Coordinates pending interactive approval prompts via oneshot channels.
 #[derive(Debug, Default)]
 pub struct ApprovalGate {
@@ -160,6 +229,7 @@ impl ApprovalGate {
             ids.push(id);
             let _ = tx.send(ApprovalResolution {
                 decision: ApprovalDecision::Deny,
+                selected_action_id: None,
                 updated_input: None,
                 message: Some(reason.to_string()),
                 interrupt: false,

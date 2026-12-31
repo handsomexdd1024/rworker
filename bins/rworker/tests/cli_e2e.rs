@@ -787,6 +787,7 @@ async fn exec_chat_completions_cli_and_env_protocol() {
             command.env("RWORKER_API_PROTOCOL", "responses");
         }
         let output = command
+            .env("XDG_CONFIG_HOME", cwd.path())
             .env("RWORKER_API_KEY", "test-key-not-real")
             .output()
             .await

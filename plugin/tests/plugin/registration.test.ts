@@ -10,6 +10,10 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import contribution, { contribute } from "../../index.server.js";
 import {
+  buildApprovalResolveFrame,
+  mapIpcOutbound,
+} from "../../server/mapping.js";
+import {
   createRworkerProvider,
   type RworkerProviderOptions,
 } from "../../server/provider.js";
@@ -266,4 +270,123 @@ test("contribute registers the provider and cleanup closes tracked connections",
   const secondCleanup = contribute(secondServer);
   assert.equal(second.length, 1);
   await secondCleanup();
+});
+
+test("mapping passes Paseo schema validation for todo timeline, question card, and plan approval", () => {
+  const ctx = { capabilities: [...ALL_PROVIDER_CAPABILITIES] };
+
+  const todoEvent = mapIpcOutbound(
+    {
+      type: "event",
+      sessionId: "s-plan",
+      payload: {
+        kind: "timeline.item",
+        item: {
+          type: "todo",
+          id: "rworker-plan",
+          items: [
+            { id: "step-1", text: "Inspect repo", completed: true, status: "completed" },
+            {
+              id: "step-2",
+              text: "Implement feature",
+              completed: false,
+              status: "in_progress",
+              activeForm: "Implementing feature",
+            },
+          ],
+        },
+      },
+    },
+    ctx,
+  );
+  assert.ok(todoEvent);
+  assertValidProviderEvents([todoEvent]);
+
+  const questionEvent = mapIpcOutbound(
+    {
+      type: "event",
+      sessionId: "s-plan",
+      payload: {
+        kind: "approval.request",
+        request: {
+          id: "perm-q1",
+          name: "ask_user",
+          kind: "question",
+          title: "Pick target",
+          input: {
+            questions: [
+              {
+                id: "q1",
+                header: "Target",
+                question: "Which target?",
+                options: [{ label: "A", description: "First" }, { label: "B" }],
+                multiSelect: false,
+                allowOther: true,
+                allowEmpty: false,
+              },
+            ],
+          },
+        },
+      },
+    },
+    ctx,
+  );
+  assert.ok(questionEvent);
+  assertValidProviderEvents([questionEvent]);
+
+  const planEvent = mapIpcOutbound(
+    {
+      type: "event",
+      sessionId: "s-plan",
+      payload: {
+        kind: "approval.request",
+        request: {
+          id: "perm-p1",
+          name: "update_plan",
+          kind: "plan",
+          title: "Approve plan and start implementation?",
+          detail: { type: "plan", text: "- [x] Step 1\n- [ ] Step 2" },
+          actions: [
+            {
+              id: "implement_ask",
+              label: "Implement (Ask)",
+              behavior: "allow",
+              variant: "primary",
+              intent: "implement",
+            },
+            {
+              id: "implement_auto",
+              label: "Implement (Auto)",
+              behavior: "allow",
+              variant: "secondary",
+              intent: "implement",
+            },
+            {
+              id: "revise",
+              label: "Keep planning",
+              behavior: "deny",
+              variant: "danger",
+              intent: "dismiss",
+            },
+          ],
+        },
+      },
+    },
+    ctx,
+  );
+  assert.ok(planEvent);
+  assertValidProviderEvents([planEvent]);
+
+  const resolveFrame = buildApprovalResolveFrame({
+    type: "session.permission",
+    sessionId: "s-plan",
+    permissionId: "perm-p1",
+    response: {
+      behavior: "allow",
+      selectedActionId: "implement_auto",
+      updatedInput: { answers: { Target: "A" } },
+    },
+  });
+  assert.equal(resolveFrame.selectedActionId, "implement_auto");
+  assert.deepEqual(resolveFrame.updatedInput, { answers: { Target: "A" } });
 });

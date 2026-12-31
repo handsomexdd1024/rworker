@@ -6,7 +6,7 @@
 
 - 支持 OpenAI Responses（默认）、OpenAI 兼容 Chat Completions 与 Anthropic Messages 三种协议，并可按模型指定出站协议与可用思考等级/预算
 - 默认统一使用 thinking effort（OpenAI 发送 reasoning effort；Anthropic 发送 adaptive thinking + `output_config.effort`），也支持显式 thinking budget
-- 内置 `read`、`write`、`edit`、`grep`、`glob`、`bash` 六个工具，并支持 stdio / HTTP MCP
+- 内置 `read`、`write`、`edit`、`grep`、`glob`、`bash`、`ask_user`、`update_plan` 八个工具，并支持 stdio / HTTP MCP（按 `annotations.read_only_hint` 自动区分只读/写操作）
 - 通过 NDJSON IPC 与 Paseo 通信，支持会话持久化、流式输出和 `ask` / `auto` / `plan` 权限模式
 - 可选经由本地 bili 代理（默认 `http://127.0.0.1:8787`）转发模型请求
 
@@ -60,7 +60,46 @@ rworker catalog | head -n 40
 
 ## 配置
 
-### Paseo 配置
+### 1. 模型目录配置（`~/.config/rworker/config.json`）
+
+`rworker` 不硬编码模型列表，动态从 `~/.config/rworker/config.json`（可通过 `--config` 或 `RWORKER_CONFIG` 覆盖）读取目录与默认选项；修改该文件后在 Paseo Providers 页面点击 Refresh 即可生效：
+
+```json
+{
+  "shownModels": [
+    "openai/gpt-5",
+    "anthropic/claude-sonnet-4-5",
+    "deepseek/deepseek-chat"
+  ],
+  "options": {
+    "upstreamBaseUrl": "https://api.example.com",
+    "apiProtocol": "responses",
+    "models": [
+      {
+        "id": "openai/gpt-5",
+        "label": "GPT-5",
+        "contextWindowMaxTokens": 256000,
+        "apiProtocol": "responses",
+        "isDefault": true
+      },
+      {
+        "id": "anthropic/claude-sonnet-4-5",
+        "label": "Claude Sonnet 4.5",
+        "contextWindowMaxTokens": 200000,
+        "apiProtocol": "anthropic-messages"
+      },
+      {
+        "id": "deepseek/deepseek-chat",
+        "label": "DeepSeek Chat",
+        "contextWindowMaxTokens": 128000,
+        "apiProtocol": "chat-completions"
+      }
+    ]
+  }
+}
+```
+
+### 2. Paseo 配置
 
 手动编辑 `~/.local/share/paseo/config.json` 前请先备份。将以下配置合并到该文件中（不要提交真实 API Key）：
 
@@ -72,16 +111,12 @@ rworker catalog | head -n 40
       "rworker": {
         "enabled": true,
         "shownModels": [
-          "byr/deepseek-v4.1-flash-coder",
-          "byr/deepseek-v4.1-flash-fast-coder",
-          "byr/deepseek-v4.1-flash-research",
-          "byr/deepseek-v4.1-flash-fast-builder",
-          "byr/deepseek-v4.1-flash-fast-integrator",
-          "byr/kimi-k3.1-pro",
-          "byr/qwen3.8-flash"
+          "openai/gpt-5",
+          "anthropic/claude-sonnet-4-5",
+          "deepseek/deepseek-chat"
         ],
         "options": {
-          "upstreamBaseUrl": "https://llmgw.byr.ink",
+          "upstreamBaseUrl": "https://api.example.com",
           "biliProxyUrl": "http://127.0.0.1:8787",
           "apiProtocol": "responses",
           "apiKey": "<YOUR_UPSTREAM_API_KEY>"
@@ -92,14 +127,14 @@ rworker catalog | head -n 40
 }
 ```
 
-上面的 7 个 `byr/*` 模型是内置目录，直接以字符串 ID 列在 `shownModels` 中。不要把这些字符串放进 `options.models`；`options.models` 只接受 `ProviderModel` 对象（至少包含 `id` 和 `label`），用于新增或覆盖模型。
+`shownModels` 列出的字符串 ID 对应 `~/.config/rworker/config.json` 或 `options.models` 中声明的模型；`options.models` 只接受 `ProviderModel` 对象（至少包含 `id` 和 `label`），用于在会话侧新增或覆盖模型。
 
 ### 主要配置项
 
 | 配置项 | 说明 | 默认值 |
 | --- | --- | --- |
 | `apiProtocol` | 全局协议：`responses`、`chat-completions`、`anthropic-messages`（另接受 `chat`、`anthropic`、`messages` 别名）；模型对象上的 `apiProtocol` 优先于它 | `responses` |
-| `upstreamBaseUrl` | 上游地址，可为基础地址、`/v1` 或当前协议的完整端点 | `https://llmgw.byr.ink` |
+| `upstreamBaseUrl` | 上游地址，可为基础地址、`/v1` 或当前协议的完整端点 | 由配置或环境变量提供 |
 | `biliProxyUrl` | bili 代理地址；设为 `false`、`null` 或 `"off"` 可关闭代理（也支持 `biliAttach: false`） | `http://127.0.0.1:8787` |
 | `apiKey` | 上游 API Key；推荐改用环境变量提供，避免写入配置文件 | 无 |
 | `maxTokens` | 正整数或 `null`；Anthropic 协议的基础 `max_tokens`（显式 budget 模式会确保其大于 `budgetTokens`） | Anthropic 下为 `16384` |
@@ -176,7 +211,7 @@ rworker catalog | head -n 40
 配置解析优先级（从高到低；会话环境变量优先于进程环境变量）：
 
 - 协议：CLI `--api-protocol` → 选中模型 `apiProtocol` → `options.apiProtocol` → session/进程 `RWORKER_API_PROTOCOL` → `responses`
-- 上游：CLI `--upstream` → `options.upstreamBaseUrl` → `RWORKER_UPSTREAM_URL` →（仅 Anthropic）`ANTHROPIC_BASE_URL` → `OPENAI_BASE_URL` → `https://llmgw.byr.ink`
+- 上游：CLI `--upstream` → `options.upstreamBaseUrl` → `RWORKER_UPSTREAM_URL` →（仅 Anthropic）`ANTHROPIC_BASE_URL` → `OPENAI_BASE_URL` → 默认回退地址
 - 密钥：`options.apiKey` → `RWORKER_API_KEY` →（仅 Anthropic）`ANTHROPIC_API_KEY` → `OPENAI_API_KEY`
 - bili：CLI `--bili` → `options.biliProxyUrl` / `biliAttach` → `BILLION_CONTEXT_ATTACH` → `http://127.0.0.1:8787`
 
@@ -191,9 +226,10 @@ rworker doctor
 
 # 无头执行一次工具回合
 export RWORKER_API_KEY="<YOUR_UPSTREAM_API_KEY>"
+export RWORKER_UPSTREAM_URL="https://api.example.com"
 rworker exec \
   --cwd "$(pwd)" \
-  --model byr/deepseek-v4.1-flash-coder \
+  --model openai/gpt-5 \
   --mode plan \
   "Reply with OK and do not modify any files."
 ```

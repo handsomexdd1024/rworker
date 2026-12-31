@@ -431,6 +431,16 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
     }
 }
 
+fn classify_mcp_tool_category(annotations: Option<&rmcp::model::ToolAnnotations>) -> ToolCategory {
+    let is_read_only = annotations
+        .is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true));
+    if is_read_only {
+        ToolCategory::ReadOnly
+    } else {
+        ToolCategory::Mutating
+    }
+}
+
 fn tool_to_entry(server_name: &str, tool: &Tool) -> McpToolEntry {
     let tool_name = tool.name.to_string();
     let exposed_name = sanitize_mcp_tool_name(server_name, &tool_name);
@@ -444,11 +454,12 @@ fn tool_to_entry(server_name: &str, tool: &Tool) -> McpToolEntry {
         server: server_name.to_owned(),
         tool: tool_name,
     };
+    let category = classify_mcp_tool_category(tool.annotations.as_ref());
     let definition = ToolDefinition {
         name: exposed_name.clone(),
         description,
         parameters,
-        category: ToolCategory::Mutating,
+        category,
         mcp: Some(identity.clone()),
     };
     McpToolEntry {
@@ -530,5 +541,27 @@ mod tests {
         let long = sanitize_mcp_tool_name(&"s".repeat(100), &"t".repeat(100));
         assert_eq!(long.len(), MCP_TOOL_NAME_MAX_LEN);
         assert!(long.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+    }
+
+    #[test]
+    fn mcp_annotations_classify_read_only_vs_mutating() {
+        assert_eq!(classify_mcp_tool_category(None), ToolCategory::Mutating);
+
+        let ro = rmcp::model::ToolAnnotations::new().read_only(true);
+        assert_eq!(classify_mcp_tool_category(Some(&ro)), ToolCategory::ReadOnly);
+
+        let ro_destructive = rmcp::model::ToolAnnotations::new()
+            .read_only(true)
+            .destructive(true);
+        assert_eq!(
+            classify_mcp_tool_category(Some(&ro_destructive)),
+            ToolCategory::Mutating
+        );
+
+        let explicit_rw = rmcp::model::ToolAnnotations::new().read_only(false);
+        assert_eq!(
+            classify_mcp_tool_category(Some(&explicit_rw)),
+            ToolCategory::Mutating
+        );
     }
 }

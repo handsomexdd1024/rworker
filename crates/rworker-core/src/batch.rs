@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::join_all;
 use rworker_mcp::McpManager;
-use rworker_tools::{truncate_and_spill, BuiltInToolRegistry};
+use rworker_tools::{
+    truncate_and_spill, AskUserRequest, BuiltInToolRegistry, UpdatePlanRequest,
+};
 use rworker_wire::{
     ApprovalDecision, AssistantItem, IpcError, IpcPermissionRequest, IpcTimelineItem,
     IpcToolCallDetail, IpcToolCallStatus, IpcToolPolicy, McpToolIdentity, ProgressSink,
@@ -16,7 +18,8 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{
-    build_permission_request, evaluate_approval, ApprovalGate, ApprovalOutcome,
+    build_permission_request, build_plan_approval_request, build_question_request,
+    evaluate_approval, ApprovalGate, ApprovalOutcome,
 };
 use crate::circuit_breaker::CircuitBreaker;
 use crate::throttle::StreamThrottler;
@@ -106,13 +109,20 @@ impl BashProgressState {
     }
 }
 
+/// Outcome of executing an entire tool batch.
+pub struct BatchOutcome {
+    pub outputs: Vec<ToolCallOutput>,
+    pub interrupted_by_user: bool,
+    pub mode_transition: Option<String>,
+}
+
 /// Executes all `K` tool calls from an assistant turn and atomically returns
 /// all `K` `ToolCallOutput` entries in the original call order.
 pub async fn execute_tool_batch(
     calls: Vec<ToolCall>,
     ctx: &BatchContext,
     circuit_breaker: &mut CircuitBreaker,
-) -> (Vec<ToolCallOutput>, bool) {
+) -> BatchOutcome {
     let prepared: Vec<PreparedCall> = calls
         .into_iter()
         .map(|call| prepare_call(call, &ctx.builtin, &ctx.mcp))
@@ -121,6 +131,8 @@ pub async fn execute_tool_batch(
     let runs = partition_contiguous_runs(&prepared, |p| p.category);
     let mut outputs: Vec<Option<ToolCallOutput>> = vec![None; prepared.len()];
     let mut interrupted_by_user = false;
+    let mut active_mode = ctx.mode.clone();
+    let mut mode_transition: Option<String> = None;
 
     for (is_parallel_ro, indices) in runs {
         if ctx.cancel.is_cancelled() || interrupted_by_user {
@@ -147,11 +159,12 @@ pub async fn execute_tool_batch(
         }
 
         if is_parallel_ro && indices.len() > 1 {
+            let mode_snapshot = active_mode.clone();
             let futs = indices
                 .iter()
-                .map(|&idx| execute_single_call(&prepared[idx], ctx));
+                .map(|&idx| execute_single_call(&prepared[idx], ctx, &mode_snapshot));
             let results = join_all(futs).await;
-            for (idx, (mut output, interrupt, effective_override)) in
+            for (idx, (mut output, interrupt, effective_override, _new_mode)) in
                 indices.into_iter().zip(results)
             {
                 if interrupt {
@@ -194,8 +207,12 @@ pub async fn execute_tool_batch(
                     continue;
                 }
                 let p = &prepared[idx];
-                let (mut output, interrupt, effective_override) =
-                    execute_single_call(p, ctx).await;
+                let (mut output, interrupt, effective_override, new_mode) =
+                    execute_single_call(p, ctx, &active_mode).await;
+                if let Some(next_mode) = new_mode {
+                    active_mode = next_mode.clone();
+                    mode_transition = Some(next_mode);
+                }
                 if interrupt {
                     interrupted_by_user = true;
                 }
@@ -230,7 +247,11 @@ pub async fn execute_tool_batch(
         })
         .collect();
 
-    (finalized, interrupted_by_user)
+    BatchOutcome {
+        outputs: finalized,
+        interrupted_by_user,
+        mode_transition,
+    }
 }
 
 fn prepare_call(
@@ -276,14 +297,450 @@ fn decode_call_input(call: &ToolCall) -> Value {
     }
 }
 
+async fn execute_ask_user_call(
+    prepared: &PreparedCall,
+    ctx: &BatchContext,
+) -> (ToolCallOutput, bool, Option<Value>, Option<String>) {
+    let call = &prepared.call;
+    let req = match AskUserRequest::parse(&prepared.parsed_input) {
+        Ok(req) => req,
+        Err(message) => {
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::PlainText {
+                    label: Some("ask_user".to_string()),
+                    text: Some(message.clone()),
+                    icon: Some("brain".to_string()),
+                },
+                IpcToolCallStatus::Failed,
+                Some(json!({ "message": message })),
+            );
+            return (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content: message,
+                    is_error: true,
+                    truncated: false,
+                    spill_path: None,
+                },
+                false,
+                call.override_input.clone(),
+                None,
+            );
+        }
+    };
+
+    emit_tool_call_item(
+        &ctx.emit,
+        call,
+        None,
+        IpcToolCallDetail::PlainText {
+            label: Some("ask_user".to_string()),
+            text: Some(req.title.clone()),
+            icon: Some("brain".to_string()),
+        },
+        IpcToolCallStatus::Running,
+        None,
+    );
+
+    let perm_id = format!("perm_{}", uuid::Uuid::new_v4());
+    let rx = {
+        let mut gate = ctx.approval_gate.lock().expect("approval gate lock");
+        gate.register(perm_id.clone())
+    };
+    let request = build_question_request(perm_id.clone(), &req);
+    (ctx.emit)(SessionEventPayload::ApprovalRequest { request });
+
+    let resolution = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => {
+            let removed = {
+                let mut gate = ctx.approval_gate.lock().expect("approval gate lock");
+                gate.remove(&perm_id)
+            };
+            if removed {
+                (ctx.emit)(SessionEventPayload::ApprovalResolved {
+                    permission_id: perm_id,
+                });
+            }
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::PlainText {
+                    label: Some("ask_user".to_string()),
+                    text: Some(req.title),
+                    icon: Some("brain".to_string()),
+                },
+                IpcToolCallStatus::Canceled,
+                None,
+            );
+            return (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content: "Canceled by user".to_string(),
+                    is_error: true,
+                    truncated: false,
+                    spill_path: None,
+                },
+                false,
+                call.override_input.clone(),
+                None,
+            );
+        }
+        res = rx => res,
+    };
+
+    let Ok(resolution) = resolution else {
+        emit_tool_call_item(
+            &ctx.emit,
+            call,
+            None,
+            IpcToolCallDetail::PlainText {
+                label: Some("ask_user".to_string()),
+                text: Some(req.title),
+                icon: Some("brain".to_string()),
+            },
+            IpcToolCallStatus::Canceled,
+            None,
+        );
+        return (
+            ToolCallOutput {
+                call_id: call.call_id.clone(),
+                tool_name: call.name.clone(),
+                content: "Question canceled".to_string(),
+                is_error: true,
+                truncated: false,
+                spill_path: None,
+            },
+            false,
+            call.override_input.clone(),
+            None,
+        );
+    };
+
+    match resolution.decision {
+        ApprovalDecision::Allow => {
+            let formatted = req.format_answers(
+                resolution.updated_input.as_ref(),
+                resolution.selected_action_id.as_deref(),
+                resolution.message.as_deref(),
+            );
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::PlainText {
+                    label: Some("ask_user".to_string()),
+                    text: Some(formatted.clone()),
+                    icon: Some("brain".to_string()),
+                },
+                IpcToolCallStatus::Completed,
+                None,
+            );
+            (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content: formatted,
+                    is_error: false,
+                    truncated: false,
+                    spill_path: None,
+                },
+                false,
+                call.override_input.clone(),
+                None,
+            )
+        }
+        ApprovalDecision::Deny => {
+            let msg = match resolution.message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(extra) => format!("User dismissed the question without answering: {extra}"),
+                None => "User dismissed the question without answering.".to_string(),
+            };
+            if resolution.interrupt {
+                ctx.cancel.cancel();
+            }
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::PlainText {
+                    label: Some("ask_user".to_string()),
+                    text: Some(msg.clone()),
+                    icon: Some("brain".to_string()),
+                },
+                if resolution.interrupt {
+                    IpcToolCallStatus::Canceled
+                } else {
+                    IpcToolCallStatus::Completed
+                },
+                None,
+            );
+            (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content: msg,
+                    is_error: false,
+                    truncated: false,
+                    spill_path: None,
+                },
+                resolution.interrupt,
+                call.override_input.clone(),
+                None,
+            )
+        }
+    }
+}
+
+async fn execute_update_plan_call(
+    prepared: &PreparedCall,
+    ctx: &BatchContext,
+    active_mode: &str,
+) -> (ToolCallOutput, bool, Option<Value>, Option<String>) {
+    let call = &prepared.call;
+    let req = match UpdatePlanRequest::parse(&prepared.parsed_input) {
+        Ok(req) => req,
+        Err(message) => {
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::Plan {
+                    text: message.clone(),
+                },
+                IpcToolCallStatus::Failed,
+                Some(json!({ "message": message })),
+            );
+            return (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content: message,
+                    is_error: true,
+                    truncated: false,
+                    spill_path: None,
+                },
+                false,
+                call.override_input.clone(),
+                None,
+            );
+        }
+    };
+
+    let markdown = req.render_markdown();
+    let summary = req.format_summary();
+
+    // Always publish the live checklist as a Paseo-native `todo` item with a
+    // stable id so updates replace the checklist in place.
+    (ctx.emit)(SessionEventPayload::TimelineItem {
+        item: IpcTimelineItem::Todo {
+            id: "rworker-plan".to_string(),
+            revert_token: None,
+            items: req.to_ipc_todo_items(),
+        },
+    });
+
+    if !req.request_approval {
+        emit_tool_call_item(
+            &ctx.emit,
+            call,
+            None,
+            IpcToolCallDetail::Plan { text: markdown },
+            IpcToolCallStatus::Completed,
+            None,
+        );
+        return (
+            ToolCallOutput {
+                call_id: call.call_id.clone(),
+                tool_name: call.name.clone(),
+                content: summary,
+                is_error: false,
+                truncated: false,
+                spill_path: None,
+            },
+            false,
+            call.override_input.clone(),
+            None,
+        );
+    }
+
+    emit_tool_call_item(
+        &ctx.emit,
+        call,
+        None,
+        IpcToolCallDetail::Plan {
+            text: markdown.clone(),
+        },
+        IpcToolCallStatus::Running,
+        None,
+    );
+
+    let perm_id = format!("perm_{}", uuid::Uuid::new_v4());
+    let rx = {
+        let mut gate = ctx.approval_gate.lock().expect("approval gate lock");
+        gate.register(perm_id.clone())
+    };
+    let request = build_plan_approval_request(perm_id.clone(), markdown.clone());
+    (ctx.emit)(SessionEventPayload::ApprovalRequest { request });
+
+    let resolution = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => {
+            let removed = {
+                let mut gate = ctx.approval_gate.lock().expect("approval gate lock");
+                gate.remove(&perm_id)
+            };
+            if removed {
+                (ctx.emit)(SessionEventPayload::ApprovalResolved {
+                    permission_id: perm_id,
+                });
+            }
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::Plan { text: markdown },
+                IpcToolCallStatus::Canceled,
+                None,
+            );
+            return (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content: "Canceled by user".to_string(),
+                    is_error: true,
+                    truncated: false,
+                    spill_path: None,
+                },
+                false,
+                call.override_input.clone(),
+                None,
+            );
+        }
+        res = rx => res,
+    };
+
+    let Ok(resolution) = resolution else {
+        emit_tool_call_item(
+            &ctx.emit,
+            call,
+            None,
+            IpcToolCallDetail::Plan { text: markdown },
+            IpcToolCallStatus::Canceled,
+            None,
+        );
+        return (
+            ToolCallOutput {
+                call_id: call.call_id.clone(),
+                tool_name: call.name.clone(),
+                content: "Plan approval canceled".to_string(),
+                is_error: true,
+                truncated: false,
+                spill_path: None,
+            },
+            false,
+            call.override_input.clone(),
+            None,
+        );
+    };
+
+    match resolution.decision {
+        ApprovalDecision::Allow => {
+            let requested_mode = match resolution.selected_action_id.as_deref() {
+                Some("implement_auto") => Some("auto".to_string()),
+                Some("implement_ask") => Some("ask".to_string()),
+                _ if active_mode == "plan" => Some("ask".to_string()),
+                _ => None,
+            };
+            let effective_mode = requested_mode.as_deref().unwrap_or(active_mode);
+            let mut content = format!(
+                "{summary}\nPlan approved by user. Active mode is now `{effective_mode}`; proceed with implementation."
+            );
+            if let Some(msg) = resolution.message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                content.push_str(&format!("\nUser note: {msg}"));
+            }
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::Plan { text: markdown },
+                IpcToolCallStatus::Completed,
+                None,
+            );
+            (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content,
+                    is_error: false,
+                    truncated: false,
+                    spill_path: None,
+                },
+                false,
+                call.override_input.clone(),
+                requested_mode,
+            )
+        }
+        ApprovalDecision::Deny => {
+            let mut content = format!(
+                "{summary}\nUser chose to keep planning (mode remains `{active_mode}`)."
+            );
+            if let Some(msg) = resolution.message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                content.push_str(&format!(" Feedback: {msg}"));
+            }
+            if resolution.interrupt {
+                ctx.cancel.cancel();
+            }
+            emit_tool_call_item(
+                &ctx.emit,
+                call,
+                None,
+                IpcToolCallDetail::Plan { text: markdown },
+                if resolution.interrupt {
+                    IpcToolCallStatus::Canceled
+                } else {
+                    IpcToolCallStatus::Completed
+                },
+                None,
+            );
+            (
+                ToolCallOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    content,
+                    is_error: false,
+                    truncated: false,
+                    spill_path: None,
+                },
+                resolution.interrupt,
+                call.override_input.clone(),
+                None,
+            )
+        }
+    }
+}
+
 async fn execute_single_call(
     prepared: &PreparedCall,
     ctx: &BatchContext,
-) -> (ToolCallOutput, bool, Option<Value>) {
+    active_mode: &str,
+) -> (ToolCallOutput, bool, Option<Value>, Option<String>) {
+    if !prepared.is_mcp && prepared.call.name == "ask_user" {
+        return execute_ask_user_call(prepared, ctx).await;
+    }
+    if !prepared.is_mcp && prepared.call.name == "update_plan" {
+        return execute_update_plan_call(prepared, ctx, active_mode).await;
+    }
+
     let mut call = prepared.call.clone();
     let mut input_value = prepared.parsed_input.clone();
     let outcome = evaluate_approval(
-        &ctx.mode,
+        active_mode,
         &call.name,
         prepared.category,
         prepared.mcp.as_ref(),
@@ -313,6 +770,7 @@ async fn execute_single_call(
                 },
                 false,
                 call.override_input,
+                None,
             );
         }
         ApprovalOutcome::Ask => {
@@ -361,6 +819,7 @@ async fn execute_single_call(
                         },
                         false,
                         call.override_input,
+                        None,
                     );
                 }
                 res = rx => res,
@@ -386,6 +845,7 @@ async fn execute_single_call(
                     },
                     false,
                     call.override_input,
+                    None,
                 );
             };
 
@@ -422,6 +882,7 @@ async fn execute_single_call(
                         },
                         resolution.interrupt,
                         call.override_input,
+                        None,
                     );
                 }
             }
@@ -655,6 +1116,7 @@ async fn execute_single_call(
         },
         false,
         call.override_input,
+        None,
     )
 }
 
@@ -853,6 +1315,16 @@ fn running_detail(name: &str, input: &Value, cwd: &std::path::Path) -> IpcToolCa
             cwd: Some(cwd.display().to_string()),
             output: None,
             exit_code: None,
+        },
+        "ask_user" => IpcToolCallDetail::PlainText {
+            label: Some("ask_user".to_string()),
+            text: input.get("title").and_then(Value::as_str).map(str::to_string),
+            icon: Some("brain".to_string()),
+        },
+        "update_plan" => IpcToolCallDetail::Plan {
+            text: UpdatePlanRequest::parse(input)
+                .map(|r| r.render_markdown())
+                .unwrap_or_default(),
         },
         _ => IpcToolCallDetail::Unknown {
             input: input.clone(),

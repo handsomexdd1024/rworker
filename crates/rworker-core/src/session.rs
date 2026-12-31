@@ -815,6 +815,7 @@ impl SessionHandle {
         &self,
         permission_id: &str,
         decision: ApprovalDecision,
+        selected_action_id: Option<String>,
         updated_input: Option<Value>,
         message: Option<String>,
         interrupt: bool,
@@ -825,6 +826,7 @@ impl SessionHandle {
                 permission_id,
                 ApprovalResolution {
                     decision,
+                    selected_action_id,
                     updated_input,
                     message,
                     interrupt,
@@ -1298,8 +1300,25 @@ impl SessionHandle {
                     emit: self.emit.clone(),
                     throttle_interval_ms: throttle_ms,
                 };
-                let (results, interrupted_by_user) =
-                    execute_tool_batch(tool_calls, &batch_ctx, &mut cb).await;
+                let batch_outcome = execute_tool_batch(tool_calls, &batch_ctx, &mut cb).await;
+                let results = batch_outcome.outputs;
+                let interrupted_by_user = batch_outcome.interrupted_by_user;
+                let updated_config = if let Some(next_mode) = batch_outcome.mode_transition {
+                    let mut st = self.core.lock().await;
+                    if st.settings.mode != next_mode {
+                        st.settings.mode = next_mode;
+                        Some(st.settings.to_ipc_state())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(config_state) = updated_config {
+                    (self.emit)(SessionEventPayload::SessionConfig {
+                        config: config_state,
+                    });
+                }
 
                 // Commit updated circuit breaker and atomic ToolBatchResult.
                 let batch_entry = TurnEntry::ToolBatchResult {

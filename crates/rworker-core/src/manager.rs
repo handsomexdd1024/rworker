@@ -375,15 +375,16 @@ impl RuntimeManager {
                 session_id,
                 permission_id,
                 decision,
+                selected_action_id,
                 updated_input,
                 message,
                 interrupt,
-                ..
             } => {
                 if let Some(handle) = self.session(&session_id).await {
                     handle.resolve_approval(
                         &permission_id,
                         decision,
+                        selected_action_id,
                         updated_input,
                         message,
                         interrupt,

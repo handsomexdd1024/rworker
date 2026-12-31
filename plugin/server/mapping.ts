@@ -1198,6 +1198,44 @@ function mapTimelineItem(value: unknown): ProviderTimelineItem | null {
       }
       return item as unknown as ProviderTimelineItem;
     }
+    case "todo": {
+      if (!Array.isArray(value.items)) return null;
+      const items: Array<{
+        text: string;
+        completed: boolean;
+        id?: string;
+        status?: "pending" | "in_progress" | "completed";
+        activeForm?: string;
+      }> = [];
+      for (const entry of value.items) {
+        if (!isRecord(entry)) continue;
+        const text = stringValue(entry.text);
+        if (text === undefined) continue;
+        const todoItem: {
+          text: string;
+          completed: boolean;
+          id?: string;
+          status?: "pending" | "in_progress" | "completed";
+          activeForm?: string;
+        } = {
+          text,
+          completed: entry.completed === true,
+        };
+        const itemId = stringValue(entry.id);
+        if (itemId !== undefined) todoItem.id = itemId;
+        if (
+          entry.status === "pending" ||
+          entry.status === "in_progress" ||
+          entry.status === "completed"
+        ) {
+          todoItem.status = entry.status;
+        }
+        const activeForm = stringValue(entry.activeForm);
+        if (activeForm !== undefined) todoItem.activeForm = activeForm;
+        items.push(todoItem);
+      }
+      return { ...base, type: "todo", items };
+    }
     case "error": {
       const message = stringValue(value.message);
       if (message === undefined) return null;
