@@ -9,7 +9,6 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use eventsource_stream::Event as SseEvent;
 use futures::future::BoxFuture;
@@ -28,8 +27,7 @@ use serde_json::{Error as JsonError, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    backoff_delay_ms, parse_error_body, parse_retry_after_ms, sse_event_stream, LlmDriver,
-    LlmError, LlmRequest, LlmStreamEvent,
+    send_with_retries, sse_event_stream, LlmDriver, LlmError, LlmRequest, LlmStreamEvent,
 };
 
 pub const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
@@ -140,88 +138,42 @@ impl LlmDriver for AnthropicMessagesDriver {
                 &self.ext
             };
 
-            let total_attempts = self.cfg.max_retries.saturating_add(1).max(1);
-            let mut attempt: u32 = 1;
-            loop {
-                if c.is_cancelled() {
-                    return Err(LlmError::Canceled);
-                }
-
-                let mut builder = client
-                    .post(&endpoint)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(ACCEPT, "text/event-stream")
-                    .header("anthropic-version", ANTHROPIC_API_VERSION)
-                    .header("x-session-id", session_header.clone())
-                    .body(body.clone());
-                if let Some(api_key) = &api_key_header {
-                    builder = builder.header("x-api-key", api_key.clone());
-                }
-
-                let response = tokio::select! {
-                    _ = c.cancelled() => return Err(LlmError::Canceled),
-                    res = builder.send() => res,
-                }
-                .map_err(LlmError::Transport)?;
-
-                let status = response.status();
-                if status.is_success() {
-                    let events = sse_event_stream(response, c.clone());
-                    let state = AnthropicSseStreamState {
-                        events,
-                        cancel: c.clone(),
-                        response_id: None,
-                        created_response_id: None,
-                        pending_events: VecDeque::new(),
-                        blocks: Vec::new(),
-                        usage: AnthropicUsage::default(),
-                        stop_reason: None,
-                        completed: false,
-                        terminated: false,
-                        cancel_reported: false,
-                    };
-                    let stream = build_anthropic_event_stream(state);
-                    return Ok(stream);
-                }
-
-                let retry_after_ms = parse_retry_after_ms(response.headers());
-                let body_bytes = tokio::select! {
-                    _ = c.cancelled() => return Err(LlmError::Canceled),
-                    res = response.bytes() => res,
-                }
-                .map_err(LlmError::Transport)?;
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                let (code, message) = parse_error_body(&body_text, status.as_u16());
-                let retryable = status.as_u16() == 429
-                    || status.as_u16() == 529
-                    || status.is_server_error();
-
-                if retryable && attempt < total_attempts {
-                    let delay_ms = backoff_delay_ms(attempt, retry_after_ms);
-                    tracing::debug!(
-                        target: "rworker_llm",
-                        status = status.as_u16(),
-                        attempt,
-                        delay_ms,
-                        "retrying Anthropic Messages request after retryable HTTP status"
-                    );
-                    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
-                    tokio::select! {
-                        _ = c.cancelled() => return Err(LlmError::Canceled),
-                        _ = sleep => {}
+            let response = send_with_retries(
+                "anthropic-messages",
+                self.cfg.max_retries,
+                &c,
+                |status| status == 529,
+                || {
+                    let mut builder = client
+                        .post(&endpoint)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCEPT, "text/event-stream")
+                        .header("anthropic-version", ANTHROPIC_API_VERSION)
+                        .header("x-session-id", session_header.clone())
+                        .body(body.clone());
+                    if let Some(api_key) = &api_key_header {
+                        builder = builder.header("x-api-key", api_key.clone());
                     }
-                    attempt += 1;
-                    continue;
-                }
+                    builder
+                },
+            )
+            .await?;
 
-                return Err(LlmError::HttpStatus {
-                    status: status.as_u16(),
-                    code,
-                    message,
-                    retryable,
-                    retry_after_ms,
-                });
-            }
+            let events = sse_event_stream(response, c.clone());
+            let state = AnthropicSseStreamState {
+                events,
+                cancel: c.clone(),
+                response_id: None,
+                created_response_id: None,
+                pending_events: VecDeque::new(),
+                blocks: Vec::new(),
+                usage: AnthropicUsage::default(),
+                stop_reason: None,
+                completed: false,
+                terminated: false,
+                cancel_reported: false,
+            };
+            Ok(build_anthropic_event_stream(state))
         }
         .boxed()
     }

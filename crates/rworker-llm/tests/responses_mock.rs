@@ -40,6 +40,9 @@ enum Script {
         chunks: Vec<(u64, String)>,
         keep_open: bool,
     },
+    /// Drops the TCP connection immediately after reading the request without
+    /// writing any HTTP response, simulating an abrupt upstream reset / EOF.
+    DropConnection,
 }
 
 impl Script {
@@ -105,6 +108,9 @@ impl MockServer {
                         }
                         Some(Script::Sse { chunks, keep_open }) => {
                             write_sse_response(&mut stream, &chunks, keep_open).await;
+                        }
+                        Some(Script::DropConnection) => {
+                            drop(stream);
                         }
                         None => {
                             write_http_response(
@@ -1213,6 +1219,67 @@ async fn exhausted_retries_and_non_retryable_http_errors_are_classified() {
         other => panic!("expected HttpStatus error, got {other:?}"),
     }
     assert_eq!(server.requests().len(), 3, "400 must not be retried");
+}
+
+#[tokio::test]
+async fn retries_transport_reset_and_503_circuit_open_with_gateway_backoff() {
+    // 1. Abrupt TCP drop (simulating ECONNRESET / premature close) retries after ~3s gateway backoff.
+    let reset_server = MockServer::start(vec![
+        Script::DropConnection,
+        Script::sse(minimal_chunks("resp_after_reset", "back online", 80, 0, 5, 0)),
+    ])
+    .await;
+    let driver = driver_for(&reset_server.url(), None, 3);
+    let started = std::time::Instant::now();
+    let events = collect_ok(&driver, base_request(vec![]))
+        .await
+        .expect("transport reset should retry and recover");
+    let elapsed = started.elapsed();
+    let (response_id, _) = expect_completed(&events);
+    assert_eq!(response_id, "resp_after_reset");
+    assert_eq!(
+        reset_server.requests().len(),
+        2,
+        "dropped connection must trigger retry"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2_900),
+        "gateway/transport retry 1 should wait >= 3s (got {elapsed:?})"
+    );
+
+    // 2. bili 503 circuit-open wait honors immediate cancellation during the 3s/8s/12s sleep.
+    let circuit_server = MockServer::start(vec![
+        Script::http(
+            503,
+            &[],
+            r#"{"error":{"message":"circuit open, next probe +10s"}}"#,
+        ),
+        Script::sse(minimal_chunks("resp_never", "unused", 10, 0, 1, 0)),
+    ])
+    .await;
+    let driver = driver_for(&circuit_server.url(), None, 3);
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = driver
+        .stream_response(base_request(vec![]), cancel)
+        .await
+        .err()
+        .expect("cancelled during 503 backoff must fail with Canceled");
+    assert!(matches!(err, LlmError::Canceled), "expected Canceled, got {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancellation must interrupt 503 gateway backoff immediately"
+    );
+    assert_eq!(
+        circuit_server.requests().len(),
+        1,
+        "cancelled 503 wait must not issue a second attempt"
+    );
 }
 
 #[tokio::test]

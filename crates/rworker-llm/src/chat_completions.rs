@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use eventsource_stream::Event as SseEvent;
 use futures::future::BoxFuture;
@@ -26,8 +25,8 @@ use serde_json::{Error as JsonError, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    backoff_delay_ms, effective_reasoning_effort, parse_error_body, parse_retry_after_ms,
-    sse_event_stream, LlmDriver, LlmError, LlmRequest, LlmStreamEvent, ResponsesClientConfig,
+    effective_reasoning_effort, send_with_retries, sse_event_stream, LlmDriver, LlmError,
+    LlmRequest, LlmStreamEvent, ResponsesClientConfig,
 };
 
 static NEXT_CHAT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -113,83 +112,44 @@ impl LlmDriver for ChatCompletionsDriver {
                 &self.ext
             };
 
-            let total_attempts = self.cfg.max_retries.saturating_add(1).max(1);
-            let mut attempt = 1u32;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(LlmError::Canceled);
-                }
-                let mut builder = client
-                    .post(&endpoint)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(ACCEPT, "text/event-stream")
-                    .header("x-session-id", session_header.clone())
-                    .body(body.clone());
-                if let Some(auth) = &auth_header {
-                    builder = builder.header(AUTHORIZATION, auth.clone());
-                }
-
-                let response = tokio::select! {
-                    _ = cancel.cancelled() => return Err(LlmError::Canceled),
-                    result = builder.send() => result,
-                }
-                .map_err(LlmError::Transport)?;
-                let status = response.status();
-                if status.is_success() {
-                    let state = ChatSseStreamState {
-                        events: sse_event_stream(response, cancel.clone()),
-                        cancel: cancel.clone(),
-                        response_id: None,
-                        created_response_id: None,
-                        local_prefix: next_chat_stream_id(),
-                        pending_events: VecDeque::new(),
-                        item_order: Vec::new(),
-                        text: String::new(),
-                        reasoning: String::new(),
-                        tool_calls: BTreeMap::new(),
-                        usage: NormalizedUsage::default(),
-                        saw_finish: false,
-                        completed: false,
-                        terminated: false,
-                        cancel_reported: false,
-                    };
-                    return Ok(build_chat_event_stream(state));
-                }
-
-                let retry_after_ms = parse_retry_after_ms(response.headers());
-                let body_bytes = tokio::select! {
-                    _ = cancel.cancelled() => return Err(LlmError::Canceled),
-                    result = response.bytes() => result,
-                }
-                .map_err(LlmError::Transport)?;
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                let (code, message) = parse_error_body(&body_text, status.as_u16());
-                let retryable = status.as_u16() == 429 || status.is_server_error();
-                if retryable && attempt < total_attempts {
-                    let delay_ms = backoff_delay_ms(attempt, retry_after_ms);
-                    tracing::debug!(
-                        target: "rworker_llm",
-                        status = status.as_u16(),
-                        attempt,
-                        delay_ms,
-                        "retrying Chat Completions request after retryable HTTP status"
-                    );
-                    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err(LlmError::Canceled),
-                        _ = sleep => {}
+            let response = send_with_retries(
+                "chat-completions",
+                self.cfg.max_retries,
+                &cancel,
+                |_| false,
+                || {
+                    let mut builder = client
+                        .post(&endpoint)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCEPT, "text/event-stream")
+                        .header("x-session-id", session_header.clone())
+                        .body(body.clone());
+                    if let Some(auth) = &auth_header {
+                        builder = builder.header(AUTHORIZATION, auth.clone());
                     }
-                    attempt += 1;
-                    continue;
-                }
-                return Err(LlmError::HttpStatus {
-                    status: status.as_u16(),
-                    code,
-                    message,
-                    retryable,
-                    retry_after_ms,
-                });
-            }
+                    builder
+                },
+            )
+            .await?;
+
+            let state = ChatSseStreamState {
+                events: sse_event_stream(response, cancel.clone()),
+                cancel: cancel.clone(),
+                response_id: None,
+                created_response_id: None,
+                local_prefix: next_chat_stream_id(),
+                pending_events: VecDeque::new(),
+                item_order: Vec::new(),
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: BTreeMap::new(),
+                usage: NormalizedUsage::default(),
+                saw_finish: false,
+                completed: false,
+                terminated: false,
+                cancel_reported: false,
+            };
+            Ok(build_chat_event_stream(state))
         }
         .boxed()
     }

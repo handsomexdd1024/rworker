@@ -11,7 +11,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::time::Duration;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eventsource_stream::{Event as SseEvent, EventStreamError, Eventsource};
 use futures::future::BoxFuture;
@@ -43,6 +45,16 @@ const SSE_INCLUDE: &str = "reasoning.encrypted_content";
 const DEFAULT_BACKOFF_BASE_MS: u64 = 200;
 const MAX_BACKOFF_MS: u64 = 5_000;
 const MAX_RETRY_AFTER_MS: u64 = 60_000;
+/// Backoff schedule (`3s -> 8s -> 12s`) for gateway/circuit-open (502/503) and
+/// retryable transport reset errors (`ECONNRESET`, premature close, etc.).
+/// Cumulative delay across retries 1 and 2 is at least 11s, reliably crossing
+/// bili's `+10s` circuit-breaker probe window.
+const GATEWAY_BACKOFF_SCHEDULE_MS: [u64; 3] = [3_000, 8_000, 12_000];
+/// Upper bound of positive jitter (`+0%..+15%`) applied to gateway/transport
+/// backoff so retries spread out without undercutting the `+10s` probe window.
+const GATEWAY_JITTER_PERCENT: u64 = 15;
+
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for the Responses driver.
 #[derive(Clone)]
@@ -203,86 +215,252 @@ impl LlmDriver for ResponsesDriver {
                 &self.ext
             };
 
-            let total_attempts = self.cfg.max_retries.saturating_add(1).max(1);
-            let mut attempt: u32 = 1;
-            loop {
-                if c.is_cancelled() {
-                    return Err(LlmError::Canceled);
-                }
+            let response = send_with_retries(
+                "responses",
+                self.cfg.max_retries,
+                &c,
+                |_| false,
+                || {
+                    let mut builder = client
+                        .post(&endpoint)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCEPT, "text/event-stream")
+                        .header("x-session-id", session_header.clone())
+                        .body(body.clone());
+                    if let Some(auth) = &auth_header {
+                        builder = builder.header(AUTHORIZATION, auth.clone());
+                    }
+                    builder
+                },
+            )
+            .await?;
 
-                let mut builder = client
-                    .post(&endpoint)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(ACCEPT, "text/event-stream")
-                    .header("x-session-id", session_header.clone())
-                    .body(body.clone());
-                if let Some(auth) = &auth_header {
-                    builder = builder.header(AUTHORIZATION, auth.clone());
-                }
+            let events = sse_event_stream(response, c.clone());
+            let state = SseStreamState {
+                events,
+                cancel: c.clone(),
+                response_id: None,
+                call_ids: HashMap::new(),
+                pending_events: VecDeque::new(),
+                finalized_item_ids: HashSet::new(),
+                fallback_items: IndexMap::new(),
+                completed: false,
+                terminated: false,
+                cancel_reported: false,
+            };
+            Ok(build_event_stream(state))
+        }
+        .boxed()
+    }
+}
 
-                let response = tokio::select! {
-                    _ = c.cancelled() => return Err(LlmError::Canceled),
-                    res = builder.send() => res,
-                }
-                .map_err(LlmError::Transport)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryBackoffKind {
+    Default,
+    GatewayOrTransport,
+}
 
-                let status = response.status();
-                if status.is_success() {
-                    let events = sse_event_stream(response, c.clone());
-                    let state = SseStreamState {
-                        events,
-                        cancel: c.clone(),
-                        response_id: None,
-                        call_ids: HashMap::new(),
-                        pending_events: VecDeque::new(),
-                        finalized_item_ids: HashSet::new(),
-                        fallback_items: IndexMap::new(),
-                        completed: false,
-                        terminated: false,
-                        cancel_reported: false,
-                    };
-                    let stream = build_event_stream(state);
-                    return Ok(stream);
-                }
+fn gateway_base_delay_ms(attempt: u32) -> u64 {
+    let idx = attempt.saturating_sub(1) as usize;
+    GATEWAY_BACKOFF_SCHEDULE_MS
+        .get(idx)
+        .copied()
+        .unwrap_or(GATEWAY_BACKOFF_SCHEDULE_MS[GATEWAY_BACKOFF_SCHEDULE_MS.len() - 1])
+}
 
-                let retry_after_ms = parse_retry_after_ms(response.headers());
-                let body_bytes = tokio::select! {
-                    _ = c.cancelled() => return Err(LlmError::Canceled),
-                    res = response.bytes() => res,
-                }
-                .map_err(LlmError::Transport)?;
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                let (code, message) = parse_error_body(&body_text, status.as_u16());
-                let retryable = status.as_u16() == 429 || status.is_server_error();
+fn next_jitter_u64() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (std::process::id() as u64).rotate_left(17);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
-                if retryable && attempt < total_attempts {
-                    let delay_ms = backoff_delay_ms(attempt, retry_after_ms);
-                    tracing::debug!(
+fn apply_positive_jitter(base_ms: u64, jitter_percent: u64, sample: u64) -> u64 {
+    let max_jitter = base_ms.saturating_mul(jitter_percent) / 100;
+    if max_jitter == 0 {
+        return base_ms;
+    }
+    base_ms.saturating_add(sample % (max_jitter.saturating_add(1)))
+}
+
+fn is_retryable_io_error_kind(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NotConnected
+    )
+}
+
+pub(crate) fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() {
+        return false;
+    }
+    if err.is_connect() || err.is_timeout() {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(current) = source {
+        if let Some(io_err) = current.downcast_ref::<io::Error>() {
+            if is_retryable_io_error_kind(io_err.kind()) {
+                return true;
+            }
+        }
+        let lower = current.to_string().to_ascii_lowercase();
+        if lower.contains("connection reset")
+            || lower.contains("connection closed before message completed")
+            || lower.contains("connection closed")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected eof")
+            || lower.contains("early eof")
+            || lower.contains("econnreset")
+            || lower.contains("channel closed")
+            || lower.contains("incomplete message")
+            || lower.contains("http2 error")
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+pub(crate) async fn send_with_retries<F>(
+    protocol: &'static str,
+    max_retries: u32,
+    cancel: &CancellationToken,
+    is_extra_retryable_status: fn(u16) -> bool,
+    mut build_request: F,
+) -> Result<reqwest::Response, LlmError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let total_attempts = max_retries.saturating_add(1).max(1);
+    let mut attempt: u32 = 1;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Canceled);
+        }
+
+        let response = match tokio::select! {
+            _ = cancel.cancelled() => return Err(LlmError::Canceled),
+            res = build_request().send() => res,
+        } {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_retryable_transport_error(&err) && attempt < total_attempts {
+                    let delay_ms =
+                        backoff_delay_ms_for(attempt, RetryBackoffKind::GatewayOrTransport, None);
+                    tracing::warn!(
                         target: "rworker_llm",
-                        status = status.as_u16(),
+                        protocol,
                         attempt,
+                        total_attempts,
                         delay_ms,
-                        "retrying Responses request after retryable HTTP status"
+                        error = %err,
+                        "retrying LLM request after retryable transport error"
                     );
                     let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
                     tokio::select! {
-                        _ = c.cancelled() => return Err(LlmError::Canceled),
+                        _ = cancel.cancelled() => return Err(LlmError::Canceled),
                         _ = sleep => {}
                     }
                     attempt += 1;
                     continue;
                 }
-
-                return Err(LlmError::HttpStatus {
-                    status: status.as_u16(),
-                    code,
-                    message,
-                    retryable,
-                    retry_after_ms,
-                });
+                return Err(LlmError::Transport(err));
             }
+        };
+
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
         }
-        .boxed()
+
+        let retry_after_ms = parse_retry_after_ms(response.headers());
+        let body_bytes = match tokio::select! {
+            _ = cancel.cancelled() => return Err(LlmError::Canceled),
+            res = response.bytes() => res,
+        } {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if is_retryable_transport_error(&err) && attempt < total_attempts {
+                    let delay_ms = backoff_delay_ms_for(
+                        attempt,
+                        RetryBackoffKind::GatewayOrTransport,
+                        retry_after_ms,
+                    );
+                    tracing::warn!(
+                        target: "rworker_llm",
+                        protocol,
+                        status = status.as_u16(),
+                        attempt,
+                        total_attempts,
+                        delay_ms,
+                        error = %err,
+                        "retrying LLM request after transport error while reading error body"
+                    );
+                    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(LlmError::Canceled),
+                        _ = sleep => {}
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LlmError::Transport(err));
+            }
+        };
+
+        let code_u16 = status.as_u16();
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        let (code, message) = parse_error_body(&body_text, code_u16);
+        let retryable =
+            code_u16 == 429 || status.is_server_error() || is_extra_retryable_status(code_u16);
+
+        if retryable && attempt < total_attempts {
+            let backoff_kind = if matches!(code_u16, 502 | 503) {
+                RetryBackoffKind::GatewayOrTransport
+            } else {
+                RetryBackoffKind::Default
+            };
+            let delay_ms = backoff_delay_ms_for(attempt, backoff_kind, retry_after_ms);
+            tracing::warn!(
+                target: "rworker_llm",
+                protocol,
+                status = code_u16,
+                attempt,
+                total_attempts,
+                delay_ms,
+                "retrying LLM request after retryable HTTP status"
+            );
+            let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(LlmError::Canceled),
+                _ = sleep => {}
+            }
+            attempt += 1;
+            continue;
+        }
+
+        return Err(LlmError::HttpStatus {
+            status: code_u16,
+            code,
+            message,
+            retryable,
+            retry_after_ms,
+        });
     }
 }
 
@@ -316,14 +494,31 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     None
 }
 
-fn backoff_delay_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+pub(crate) fn backoff_delay_ms_for(
+    attempt: u32,
+    kind: RetryBackoffKind,
+    retry_after_ms: Option<u64>,
+) -> u64 {
     if let Some(hint) = retry_after_ms {
         return hint.min(MAX_RETRY_AFTER_MS);
     }
-    let exponent = attempt.saturating_sub(1).min(10);
-    DEFAULT_BACKOFF_BASE_MS
-        .saturating_mul(1u64 << exponent)
-        .min(MAX_BACKOFF_MS)
+    match kind {
+        RetryBackoffKind::Default => {
+            let exponent = attempt.saturating_sub(1).min(10);
+            DEFAULT_BACKOFF_BASE_MS
+                .saturating_mul(1u64 << exponent)
+                .min(MAX_BACKOFF_MS)
+        }
+        RetryBackoffKind::GatewayOrTransport => {
+            let base = gateway_base_delay_ms(attempt);
+            apply_positive_jitter(base, GATEWAY_JITTER_PERCENT, next_jitter_u64())
+        }
+    }
+}
+
+#[cfg(test)]
+fn backoff_delay_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+    backoff_delay_ms_for(attempt, RetryBackoffKind::Default, retry_after_ms)
 }
 
 fn parse_error_body(body: &str, status: u16) -> (Option<String>, String) {
@@ -1548,6 +1743,71 @@ mod tests {
         headers.insert("retry-after", HeaderValue::from_static("3600"));
         assert_eq!(parse_retry_after_ms(&headers), Some(3_600_000));
         assert_eq!(backoff_delay_ms(1, Some(3_600_000)), MAX_RETRY_AFTER_MS);
+    }
+
+    #[test]
+    fn gateway_backoff_schedule_crosses_10s_with_jitter() {
+        assert_eq!(gateway_base_delay_ms(1), 3_000);
+        assert_eq!(gateway_base_delay_ms(2), 8_000);
+        assert_eq!(gateway_base_delay_ms(3), 12_000);
+        assert_eq!(gateway_base_delay_ms(4), 12_000);
+
+        // Deterministic jitter bounds check (+0%..+15%)
+        assert_eq!(apply_positive_jitter(3_000, 15, 0), 3_000);
+        assert_eq!(apply_positive_jitter(3_000, 15, 450), 3_450);
+        assert_eq!(apply_positive_jitter(8_000, 15, 1_200), 9_200);
+        assert_eq!(apply_positive_jitter(12_000, 15, 1_800), 13_800);
+
+        let mut seen_attempt1 = HashSet::new();
+        for _ in 0..64 {
+            let d1 = backoff_delay_ms_for(1, RetryBackoffKind::GatewayOrTransport, None);
+            let d2 = backoff_delay_ms_for(2, RetryBackoffKind::GatewayOrTransport, None);
+            let d3 = backoff_delay_ms_for(3, RetryBackoffKind::GatewayOrTransport, None);
+            assert!((3_000..=3_450).contains(&d1), "d1 out of range: {d1}");
+            assert!((8_000..=9_200).contains(&d2), "d2 out of range: {d2}");
+            assert!((12_000..=13_800).contains(&d3), "d3 out of range: {d3}");
+            // Cumulative wait across retry 1 + retry 2 always clears bili's +10s probe window.
+            assert!(d1 + d2 >= 11_000, "d1+d2 must exceed 10s: {}", d1 + d2);
+            seen_attempt1.insert(d1);
+        }
+        assert!(
+            seen_attempt1.len() > 1,
+            "jitter should spread retry delays across distinct values"
+        );
+
+        // Explicit Retry-After still takes precedence (capped at MAX_RETRY_AFTER_MS).
+        assert_eq!(
+            backoff_delay_ms_for(1, RetryBackoffKind::GatewayOrTransport, Some(50)),
+            50
+        );
+        assert_eq!(
+            backoff_delay_ms_for(1, RetryBackoffKind::GatewayOrTransport, Some(999_999)),
+            MAX_RETRY_AFTER_MS
+        );
+    }
+
+    #[test]
+    fn retryable_io_error_kinds_cover_econnreset_and_transient_drops() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::NotConnected,
+        ] {
+            assert!(
+                is_retryable_io_error_kind(kind),
+                "{kind:?} should be retryable"
+            );
+        }
+        for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::PermissionDenied] {
+            assert!(
+                !is_retryable_io_error_kind(kind),
+                "{kind:?} should not be retryable"
+            );
+        }
     }
 
     #[test]
